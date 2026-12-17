@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env*
+.orbit-agy/
+*.sqlite*
+*.db
+status.tick
+settings.json
+*.log
+*.zip
+*.bundle
+.coverage
+.pytest_cache/
