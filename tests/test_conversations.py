@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import orbit
 import orbit_chrome as chrome
@@ -36,6 +36,30 @@ class Store(unittest.TestCase):
         }
         data.update(extra)
         return data
+
+    def test_duplicate_cached_conversations_use_confirmed_account(self):
+        with self.db:
+            self.db.executemany("INSERT INTO accounts(id,label,email,kind) VALUES(?,?,?,?)", [
+                (101,"Alpha","a@example.org","g"), (102,"Beta","b@example.org","g"),
+            ])
+        status.save_conversation(self.db,101,("same-id","Shared title","/tmp/a"),30)
+        status.save_conversation(self.db,102,("same-id","Shared title","/tmp/b"),20)
+        status.save_conversation(self.db,102,("distinct-id","Shared title","/tmp/b"),10)
+        panel = Mock(db=self.db, cli_email="b@example.org")
+        rows = orbit.AccountPanel.account_conversations(panel)
+        groups = list(orbit.conversation_groups(rows))
+        self.assertEqual([r["conversation_id"] for r in groups], ["same-id","distinct-id"])
+        self.assertEqual([r["account"] for r in groups[0]["copies"]], [101,102])
+        self.assertEqual(len(list(orbit.conversation_groups(rows,"a@example.org"))),1)
+
+        orbit.AccountPanel.resume_cached_conversation(panel,"same-id")
+        panel.resume_conversation.assert_called_once_with("same-id","/tmp/b","Shared title","b@example.org")
+        panel.resume_conversation.reset_mock()
+        for unknown in (None,"c@example.org"):
+            panel.cli_email = unknown
+            orbit.AccountPanel.resume_cached_conversation(panel,"same-id")
+        panel.resume_conversation.assert_not_called()
+        self.assertEqual(len(orbit.AccountPanel.account_conversations(panel)),3)
 
     def test_off_by_default(self):
         self.assertEqual(status.record(self.db, self.payload(), 1000), "Linked")

@@ -6,7 +6,7 @@ from datetime import date, datetime
 
 GROUPS = {"gemini": "Gemini", "3p": "Claude / GPT"}
 WINDOWS = ("5-hour", "Weekly")
-EVENTS = ("Expires", "Renews", "Trial ends")
+EVENTS = ("Expires", "Renews", "Trial ends", "Promotion")
 PLANS = ("Unspecified", "Free", "AI Plus", "AI Pro", "AI Ultra", "Workspace", "Enterprise", "Other")
 SOURCES = ("Unspecified", "Google One", "Play Store", "Admin console", "Invoice", "Email", "Other")
 BG, TILE, INK, MUTED = "#101822", "#182431", "#eff5fa", "#aabcd0"
@@ -64,13 +64,15 @@ def stale(captured, now):
     return captured is None or not 0 <= now - captured < 3600
 
 
-def display(reading, captured, now):
+def display(reading, captured, now, *, keep_stale_amount=False):
     if not reading:
         return "-"
     left, reset = reading
     if reset is not None and reset <= now:
-        return "Check again"
-    amount = "Stale" if stale(captured, now) else left or "-"
+        return left + " (Stale)" if keep_stale_amount and left else "Check again"
+    amount = left or "-"
+    if stale(captured, now):
+        amount = left + " (Stale)" if keep_stale_amount and left else "Stale"
     return amount + ("  /  " + age(reset-now) if reset is not None else "")
 
 
@@ -91,29 +93,66 @@ def quota_line(name, left, reset, captured, now):
     return f"{title:<25}  {amount:<15}  Reset  {when}"
 
 
-def plan_label(row, now):
-    if not row["plan_end"]:
-        return "Set date"
-    day = date.fromisoformat(row["plan_end"])
+def row_value(row, key):
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return None
+
+
+def active_plan(row, now):
+    """Return (kind, iso_date) for the nearest applicable plan date."""
+    event = row_value(row, "event") or "Expires"
+    end = row_value(row, "plan_end")
+    if event != "Promotion":
+        return (event, end) if end else (None, None)
+    renew = row_value(row, "plan_renew")
     today = datetime.fromtimestamp(now).date()
-    event = row["event"] or "Expires"
-    if day < today:
+    if end and date.fromisoformat(end) < today:
+        return "Expires", end
+    dates = [(kind, val) for kind, val in (("Renews", renew), ("Expires", end)) if val]
+    if not dates:
+        return None, None
+    return min(dates, key=lambda item: (date.fromisoformat(item[1]), 0 if item[0] == "Expires" else 1))
+
+
+def plan_label(row, now):
+    event, iso = active_plan(row, now)
+    if not iso:
+        return "Set date"
+    day = date.fromisoformat(iso)
+    today = datetime.fromtimestamp(now).date()
+    delta = (day - today).days
+    if delta < 0:
         return "Review renewal" if event == "Renews" else "Past end"
-    return event + (" today" if day == today else day.strftime(" %d %b"))
+    if delta == 0:
+        return event + " today"
+    base = event + day.strftime(" %d %b")
+    return f"{base} ({delta}d left)" if delta <= 7 else base
 
 
 def commit(db, account, plan):
     """Save reminders only. The CLI owns all measured usage fields."""
-    end, event, product, source, session = plan
-    if end:
-        day = date.fromisoformat(end)
-        if day.isoformat() != end or not 2000 <= day.year <= 2100:
-            raise ValueError("Invalid date.")
+    if len(plan) == 5:
+        end, event, product, source, session = plan
+        renew = None
+    elif len(plan) == 6:
+        end, event, product, source, session, renew = plan
+    else:
+        raise ValueError("Invalid plan data.")
+    if event != "Promotion":
+        renew = None
+    for stamp in (end, renew):
+        if stamp:
+            day = date.fromisoformat(stamp)
+            if day.isoformat() != stamp or not 2000 <= day.year <= 2100:
+                raise ValueError("Invalid date.")
     if event not in EVENTS or product not in PLANS or source not in SOURCES:
         raise ValueError("Unknown plan value.")
     with db:
         result = db.execute("""UPDATE accounts SET plan_end=?,event=?,product=?,source=?,
-                                 session_end=? WHERE id=?""", (*plan,account))
+                                 session_end=?,plan_renew=? WHERE id=?""",
+                            (end, event, product, source, session, renew, account))
         if result.rowcount != 1:
             raise ValueError("This account was removed.")
 
@@ -285,11 +324,18 @@ class CheckIn:
         self.source=combo(1,"Source",SOURCES,row["source"],14)
         self.event=combo(2,"Event",EVENTS,row["event"],11)
         self.end=row["plan_end"]
+        self.renew=row_value(row,"plan_renew")
         self.session=row["session_end"]
-        label(plan,"Plan date",MUTED,9).grid(row=0,column=3,sticky="w",pady=(0,5))
+        self.plan_label=label(plan,"Plan date",MUTED,9)
+        self.plan_label.grid(row=0,column=3,sticky="w",pady=(0,5))
         self.plan_button=button(plan,self.end or "Choose date",lambda:choose_date(
-            win,"Plan date",self.end,self.set_end),width=13)
+            win,"Expires" if self.event.get()=="Promotion" else "Plan date",self.end,self.set_end),width=13)
         self.plan_button.grid(row=1,column=3)
+        self.renew_label=label(plan,"Renews",MUTED,9)
+        self.renew_button=button(plan,self.renew or "Choose date",lambda:choose_date(
+            win,"Renews",self.renew,self.set_renew),width=13)
+        self.event.bind("<<ComboboxSelected>>",lambda _:self.sync_event())
+        self.sync_event()
         label(plan,"Session ends",MUTED,9).grid(row=2,column=0,sticky="w",pady=(10,0))
         self.session_button=button(plan,clock(self.session),lambda:choose_date(
             win,"Session ends",self.session,self.set_session,True,True))
@@ -310,16 +356,31 @@ class CheckIn:
         button(actions,"Save",self.submit,not self.next_id).pack(side="right",padx=6)
         win.bind("<Control-Return>",lambda _:self.submit(bool(self.next_id)))
 
+    def sync_event(self):
+        promo=self.event.get()=="Promotion"
+        self.plan_label.config(text="Expires" if promo else "Plan date")
+        if promo:
+            self.renew_label.grid(row=0,column=4,sticky="w",padx=(8,0),pady=(0,5))
+            self.renew_button.grid(row=1,column=4,padx=(8,0))
+        else:
+            self.renew_label.grid_remove()
+            self.renew_button.grid_remove()
+
     def set_end(self,value):
         self.end=value
         self.plan_button.config(text=value or "Choose date")
+
+    def set_renew(self,value):
+        self.renew=value
+        self.renew_button.config(text=value or "Choose date")
 
     def set_session(self,value):
         self.session=value
         self.session_button.config(text=clock(value))
 
     def submit(self,advance=False):
-        plan=self.end,self.event.get(),self.product.get(),self.source.get(),self.session
+        event=self.event.get()
+        plan=self.end,event,self.product.get(),self.source.get(),self.session,self.renew if event=="Promotion" else None
         try:
             commit(self.panel.db,self.row["id"],plan)
         except (sqlite3.Error,ValueError) as exc:

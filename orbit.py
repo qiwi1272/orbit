@@ -68,7 +68,7 @@ def open_directory(file):
                               ("tier", "TEXT"), ("quota_json", "TEXT"),
                               ("event","TEXT"), ("product","TEXT"), ("source","TEXT"),
                               ("quota_at","INTEGER"), ("quota_source","TEXT"), ("chrome_profile","TEXT"),
-                              ("program","TEXT"),("in_terminal","INTEGER")):
+                              ("program","TEXT"),("in_terminal","INTEGER"),("plan_renew","TEXT")):
                 if name not in existing:
                     db.execute(f"ALTER TABLE accounts ADD COLUMN {name} {typ}")
             if "quota_at" not in existing:
@@ -147,15 +147,7 @@ def feed_settings(path):
     return raw, settings
 
 
-def configure_feed(path, connect):
-    original, settings = feed_settings(path)
-    line = status_config()["statusLine"]
-    if connect and "statusLine" not in settings:
-        settings["statusLine"] = line
-    elif not connect and settings.get("statusLine") == line:
-        del settings["statusLine"]
-    else:
-        raise ValueError
+def _write_json_checked(path, original, settings):
     data = json.dumps(settings, indent=2, allow_nan=False) + "\n"
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
@@ -173,6 +165,96 @@ def configure_feed(path, connect):
         temp.unlink(missing_ok=True)
 
 
+def configure_feed(path, connect):
+    original, settings = feed_settings(path)
+    line = status_config()["statusLine"]
+    if connect and "statusLine" not in settings:
+        settings["statusLine"] = line
+    elif not connect and settings.get("statusLine") == line:
+        del settings["statusLine"]
+    else:
+        raise ValueError
+    _write_json_checked(path, original, settings)
+
+
+USAGE_INDICATORS = ["context", "quota", "reset"]
+
+
+def configure_indicators(path, enable):
+    original, settings = feed_settings(path)
+    if enable:
+        settings["usageIndicators"] = list(USAGE_INDICATORS)
+    elif settings.get("usageIndicators") == USAGE_INDICATORS:
+        del settings["usageIndicators"]
+    else:
+        raise ValueError
+    _write_json_checked(path, original, settings)
+
+
+def title_config():
+    script = Path(__file__).resolve().with_name("orbit_title.py")
+    command = shlex.join([sys.executable, "-I", "-S", str(script)])
+    return {"title": {"type": "command", "command": command}}
+
+
+def configure_title(path, connect):
+    original, settings = feed_settings(path)
+    entry = title_config()["title"]
+    if connect and "title" not in settings:
+        settings["title"] = entry
+    elif not connect and settings.get("title") == entry:
+        del settings["title"]
+    else:
+        raise ValueError
+    _write_json_checked(path, original, settings)
+
+
+def hook_path():
+    return Path.home() / ".gemini" / "config" / "hooks.json"
+
+
+def hook_config():
+    script = Path(__file__).resolve().with_name("orbit_notify.py")
+    command = shlex.join([sys.executable, "-I", "-S", str(script)])
+    return {"type": "command", "command": command}
+
+
+def configure_hook(path, connect):
+    original, data = feed_settings(path)
+    entry = hook_config()
+    hooks = data.get("hooks")
+    if hooks is None:
+        hooks = {}
+    elif not isinstance(hooks, dict):
+        raise ValueError
+    stop_list = hooks.get("Stop")
+    if stop_list is None:
+        stop_list = []
+    elif not isinstance(stop_list, list):
+        raise ValueError
+    wrapper = {"hooks": [entry]}
+    present = wrapper in stop_list
+    if connect and not present:
+        stop_list = [*stop_list, wrapper]
+        hooks = dict(hooks, Stop=stop_list)
+        data = dict(data, hooks=hooks)
+    elif not connect and present:
+        stop_list = [item for item in stop_list if item != wrapper]
+        hooks = dict(hooks)
+        if stop_list:
+            hooks["Stop"] = stop_list
+        else:
+            hooks.pop("Stop", None)
+        data = dict(data)
+        if hooks:
+            data["hooks"] = hooks
+        else:
+            data.pop("hooks", None)
+    else:
+        raise ValueError
+    _write_json_checked(path, original, data)
+
+
 def clean_report(raw):
     # Keep the CLI's columns and reset information without interpreting unknown units.
     raw = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", raw)
@@ -182,6 +264,62 @@ def clean_report(raw):
 
 BG, TILE, INK, SUB, MINT = desk.BG, desk.TILE, desk.INK, desk.MUTED, desk.MINT
 COLORS = {"ok": INK, "neutral": SUB, "soon": "#ffce73", "late": "#ff9388"}
+
+
+def quota_fraction(text):
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if raw.endswith("%"):
+        try:
+            val = float(raw[:-1])
+            if 0.0 <= val <= 100.0:
+                return val / 100.0
+        except ValueError:
+            return None
+    return None
+
+
+def quota_bar_color(frac, stale=False):
+    if stale:
+        return COLORS["soon"]
+    if frac <= 0.15:
+        return COLORS["late"]
+    if frac <= 0.40:
+        return COLORS["soon"]
+    return MINT
+
+
+def make_quota_bar(tk, parent, frac, stale=False, width=64, height=8, bg=TILE):
+    canvas = tk.Canvas(parent, width=width, height=height, bg=bg, highlightthickness=0, bd=0)
+    canvas.create_rectangle(0, 1, width, height - 1, fill=desk.BLUE, outline="")
+    fill_w = max(2, int(round(width * max(0.0, min(1.0, frac))))) if frac > 0 else 0
+    if fill_w:
+        canvas.create_rectangle(0, 1, fill_w, height - 1, fill=quota_bar_color(frac, stale), outline="")
+    return canvas
+
+
+def row_sort_key(col, row, group_data, now):
+    if col == "Account":
+        return (0, (row["label"] or "").lower(), (row["email"] or "").lower())
+    if col == "Plan":
+        prod = row["product"]
+        if not prod or prod == "Unspecified":
+            prod = row["tier"] or ""
+        return (0 if prod else 1, prod.lower())
+    if col == "Plan date":
+        _, iso = desk.active_plan(row, now)
+        return (0, iso) if iso else (1, "9999-99-99")
+    if col in ("5-hour", "Weekly"):
+        reading = group_data.get("5-hour" if col == "5-hour" else "Weekly")
+        if not reading:
+            return (1, 0.0)
+        frac = quota_fraction(reading[0])
+        return (0, frac) if frac is not None else (1, 0.0)
+    if col == "Last reading":
+        at = row["quota_at"]
+        return (0, at) if at is not None else (1, -1)
+    return (0, row["id"])
 
 
 def chip(tk, parent, text, command, primary=False):
@@ -208,8 +346,8 @@ def prefer(db, name, value):
 
 def bulk(db, text, kind="g"):
     emails = list(dict.fromkeys(x.lower() for x in re.split(r"[,;\s]+",text.strip()) if x))
-    if not 1 <= len(emails) <= 500:
-        raise ValueError("Paste 1 to 500 email addresses.")
+    if not 1 <= len(emails) <= 10:
+        raise ValueError("Paste 1 to 10 email addresses.")
     if any(len(x)>254 or not re.fullmatch(r"[\w.+%-]+@[\w.-]+\.[\w-]+", x) for x in emails):
         raise ValueError("Check the list. Paste email addresses only.")
     count = 0
@@ -275,6 +413,18 @@ def panel_switch(path, route=None, identity=None):
         if route and message==SWITCH_OK and not (Path(folder)/"opened").exists():
             return "Signed in, but agy bypassed the Chrome launcher. Verify the account in agy."
         return message
+
+
+def conversation_groups(rows, needle=""):
+    """Group display rows by exact cached ID without dropping account provenance."""
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["conversation_id"], []).append(row)
+    for copies in groups.values():
+        if not needle or any(needle in " ".join(
+            (row["label"], row["email"], row["title"] or "", row["conversation_id"],
+             row["project_dir"] or "")).lower() for row in copies):
+            yield dict(copies[0], copies=tuple(copies))
 
 
 class ConversationSelector:
@@ -343,7 +493,7 @@ class ConversationSelector:
         state = "normal" if item and not self.panel.busy else "disabled"
         self.resume_btn.config(state=state)
         self.copy_btn.config(state="normal" if item else "disabled")
-        has_clear = bool(item or self.panel.selected())
+        has_clear = len(item["copies"]) == 1 if item else bool(self.panel.selected())
         self.clear_btn.config(state="normal" if has_clear and self.items else "disabled")
 
     def refresh(self):
@@ -362,18 +512,18 @@ class ConversationSelector:
             self.tree.delete(iid)
         self.items = {}
         now = int(time.time())
-        for row in rows:
+        for row in conversation_groups(rows, needle):
+            if len(self.items) == 64:
+                break
             title = row["title"] or row["conversation_id"][:12]
             folder = row["project_dir"] or ""
-            hay = " ".join((row["label"], row["email"], title, row["conversation_id"], folder)).lower()
-            if needle and needle not in hay:
-                continue
-            iid = f"{row['account']}:{row['conversation_id']}"
+            iid = row["conversation_id"]
             self.items[iid] = row
             place = short(Path(folder).name if folder else "Home", 24)
             age_text = span(max(0, now - row["updated_at"])) + " ago"
             self.tree.insert("", "end", iid=iid, values=(
-                short(row["label"], 16), short(title, 38), place, age_text))
+                (short(row["label"], 16) if len(row["copies"]) == 1
+                 else f"{len(row['copies'])} accounts"), short(title, 38), place, age_text))
         if prev_key and prev_key in self.items:
             self.tree.selection_set(prev_key)
         elif self.items:
@@ -392,7 +542,7 @@ class ConversationSelector:
     def resume(self):
         item = self.current()
         if item:
-            self.panel.resume_conversation(item["conversation_id"], item["project_dir"], item["title"], item["email"])
+            self.panel.resume_cached_conversation(item["conversation_id"])
 
     def copy_id(self):
         item = self.current()
@@ -403,6 +553,8 @@ class ConversationSelector:
 
     def clear(self):
         item = self.current()
+        if item and len(item["copies"]) != 1:
+            return
         row = self.panel.selected()
         target = item["account"] if item else (row["id"] if row else None)
         if target is not None:
@@ -436,6 +588,9 @@ class AccountPanel:
         self.conv_window=None
         self.conv_options=[]
         self.conv_context=None
+        self.sort_col=None
+        self.sort_desc=False
+        self.active_tab="quota"
         self.agy=None
         self.quota=None
         self.busy=False
@@ -542,9 +697,10 @@ class AccountPanel:
         root.option_add("*TCombobox*Listbox.selectForeground",BG)
         self.list = ttk.Treeview(frame, columns=columns, show="headings", height=5,
                                  style="Orbit.Treeview", selectmode="browse")
-        titles=["Account","Plan","Plan date","5-hour quota","Weekly quota","Last checked"]
-        for col,title,width in zip(columns,titles,[156,126,164,161,172,139]):
-            self.list.heading(col, text=title, anchor="w")
+        self.col_titles=dict(zip(columns,["Account","Plan","Plan date","5-hour quota","Weekly quota","Last checked"]))
+        for col,width in zip(columns,[156,126,164,161,172,139]):
+            self.list.heading(col, text=self.col_titles[col], anchor="w",
+                              command=lambda c=col: self.sort_by(c))
             self.list.column(col, width=width, minwidth=90)
         self.list.tag_configure("recent", foreground=MINT)
         self.list.tag_configure("soon", foreground=COLORS["soon"])
@@ -562,6 +718,22 @@ class AccountPanel:
         self.list.bind("<<TreeviewSelect>>", lambda _: self.describe())
         self.list.bind("<Double-1>", lambda _: self.check_in())
         self.list.bind("<Return>", lambda _: self.check_in())
+        self.row_menu=tk.Menu(root,tearoff=0,bg=TILE,fg=INK,activebackground=MINT,
+                              activeforeground=BG,relief="flat",bd=0,font=("DejaVu Sans",10))
+        self.row_menu.add_command(label="Login",command=self.switch)
+        self.row_menu.add_command(label="Check usage",command=self.read_usage)
+        self.row_menu.add_command(label="Set dates",command=self.check_in)
+        self.row_menu.add_command(label="Edit account",command=lambda: self.edit(self.selected()))
+        self.row_menu.add_command(label="Open agy",command=self.open_agy)
+        self.row_menu.add_separator()
+        self.row_menu.add_command(label="Clear CLI report",command=self.clear_report)
+        def show_row_menu(ev):
+            iid=self.list.identify_row(ev.y)
+            if iid:
+                self.list.selection_set(iid)
+                self.describe()
+                self.row_menu.tk_popup(ev.x_root,ev.y_root)
+        self.list.bind("<Button-3>",show_row_menu)
         root.bind("<Control-k>",lambda _: self.check_in())
         line = tk.Frame(root, bg=BG)
         self.switch_button=chip(tk,line,"Login",self.switch,True)
@@ -573,21 +745,11 @@ class AccountPanel:
         self.edit_button.pack(side="right",padx=(7,0))
         self.record_button=chip(tk,line,"Set dates",self.check_in)
         self.record_button.pack(side="right")
-        conv_bar=tk.Frame(root,bg=BG)
-        desk.label(conv_bar,"Conversations",SUB,9).pack(side="left",padx=(0,10))
-        self.conv_box=ttk.Combobox(conv_bar,state="readonly",width=42,height=8)
-        self.conv_box.pack(side="left",fill="x",expand=True)
-        self.detach_button=chip(tk,conv_bar,"Detach ↗",self.detach_conversations)
-        self.detach_button.pack(side="right",padx=(7,0))
-        self.resume_button=chip(tk,conv_bar,"Resume",self.resume_selected)
-        self.resume_button.config(width=9)
-        self.resume_button.pack(side="right",padx=(7,0))
         self.title=desk.label(line,"",INK,11,True)
         self.title.pack(fill="x",expand=True,side="left")
         info=tk.Frame(root,bg=TILE,padx=14,pady=10)
         # Reserve the controls and details first. Scroll the table on short displays.
         info.pack(side="bottom",fill="x",pady=(3,0))
-        conv_bar.pack(side="bottom",fill="x",pady=(0,8))
         line.pack(side="bottom",fill="x",pady=(12,6))
         frame.pack(fill="both",expand=True)
         self.facts=tk.Text(info,height=7,width=34,wrap="word",bg=TILE,fg=INK,
@@ -595,10 +757,21 @@ class AccountPanel:
                            font=("DejaVu Sans",9),state="disabled",tabs=(101,))
         self.facts.pack(side="left",fill="y")
         tk.Frame(info,bg=desk.BLUE,width=1).pack(side="left",fill="y",padx=12)
-        self.detail=tk.Text(info,height=8,width=50,wrap="word",bg=TILE,fg=INK,
+        right_pane=tk.Frame(info,bg=TILE)
+        right_pane.pack(side="left",fill="both",expand=True)
+        tab_bar=tk.Frame(right_pane,bg=TILE)
+        tab_bar.pack(fill="x",pady=(0,6))
+        self.quota_tab_btn=chip(tk,tab_bar,"Quota",lambda: self.select_tab("quota"),True)
+        self.quota_tab_btn.config(padx=10,pady=3)
+        self.quota_tab_btn.pack(side="left")
+        self.conv_tab_btn=chip(tk,tab_bar,"Conversations",lambda: self.select_tab("conversations"))
+        self.conv_tab_btn.config(padx=10,pady=3)
+        self.conv_tab_btn.pack(side="left",padx=(6,0))
+        self.quota_tab=tk.Frame(right_pane,bg=TILE)
+        self.detail=tk.Text(self.quota_tab,height=7,width=50,wrap="word",bg=TILE,fg=INK,
                             relief="flat",bd=0,highlightthickness=0,spacing3=3,
-                            font=("DejaVu Sans",9),state="disabled",tabs=(175,278))
-        detailbar=ttk.Scrollbar(info,command=self.detail.yview)
+                            font=("DejaVu Sans",9),state="disabled",tabs=(175,290))
+        detailbar=ttk.Scrollbar(self.quota_tab,command=self.detail.yview)
         def scroll_details(first,last):
             if float(first)>0 or float(last)<1:
                 if not detailbar.winfo_manager():
@@ -608,6 +781,18 @@ class AccountPanel:
             detailbar.set(first,last)
         self.detail.config(yscrollcommand=scroll_details)
         self.detail.pack(fill="both",expand=True)
+        self.conv_tab=tk.Frame(right_pane,bg=TILE)
+        desk.label(self.conv_tab,"Recent agy threads for this account",SUB,9).pack(anchor="w",pady=(2,6))
+        self.conv_box=ttk.Combobox(self.conv_tab,state="readonly",width=42,height=8)
+        self.conv_box.pack(fill="x",pady=(0,8))
+        conv_actions=tk.Frame(self.conv_tab,bg=TILE)
+        conv_actions.pack(fill="x")
+        self.resume_button=chip(tk,conv_actions,"Resume",self.resume_selected,True)
+        self.resume_button.config(width=9)
+        self.resume_button.pack(side="left")
+        self.detach_button=chip(tk,conv_actions,"Detach ↗",self.detach_conversations)
+        self.detach_button.pack(side="left",padx=(7,0))
+        self.quota_tab.pack(fill="both",expand=True)
         for view in (self.detail,self.facts):
             for tag,color in COLORS.items():
                 view.tag_configure(tag,foreground=color)
@@ -640,6 +825,30 @@ class AccountPanel:
             widget.bind(event,enter,add="+")
         for event in ("<Leave>","<FocusOut>","<ButtonPress>","<KeyPress>","<Unmap>"):
             widget.bind(event,lambda _:self.tip_label.place_forget(),add="+")
+
+    def select_tab(self, name):
+        self.active_tab = name
+        if name == "conversations":
+            self.quota_tab.pack_forget()
+            self.conv_tab.pack(fill="both", expand=True)
+            self.quota_tab_btn.config(bg=desk.BLUE, fg=INK, font=("DejaVu Sans", 9, "normal"))
+            self.conv_tab_btn.config(bg=MINT, fg=BG, font=("DejaVu Sans", 9, "bold"))
+        else:
+            self.conv_tab.pack_forget()
+            self.quota_tab.pack(fill="both", expand=True)
+            self.quota_tab_btn.config(bg=MINT, fg=BG, font=("DejaVu Sans", 9, "bold"))
+            self.conv_tab_btn.config(bg=desk.BLUE, fg=INK, font=("DejaVu Sans", 9, "normal"))
+
+    def sort_by(self, col):
+        if self.sort_col == col:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col = col
+            self.sort_desc = False
+        for c, title in self.col_titles.items():
+            mark = (" ▾" if self.sort_desc else " ▴") if c == self.sort_col else ""
+            self.list.heading(c, text=title + mark)
+        self.refresh()
 
     def set_group(self,name):
         self.group=name
@@ -967,6 +1176,97 @@ class AccountPanel:
             win.clipboard_append(json.dumps(status_config(),indent=2))
             setup.config(text="Copied. Keep Orbit open while pasting.")
         chip(tk,win,"Copy status line JSON",copy_setup).pack(anchor="w",pady=8)
+        extras = tk.Frame(win, bg=BG)
+        extras.pack(anchor="w", pady=(2, 6))
+        def toggle_indicators():
+            from tkinter import messagebox
+            try:
+                _, cfg = feed_settings(path)
+                enable = cfg.get("usageIndicators") != USAGE_INDICATORS
+            except (ValueError, OSError, RecursionError):
+                setup.config(text="Could not read agy settings.", fg=COLORS["soon"])
+                return
+            msg = ("Enable agy's built-in usage indicators (context, quota, reset)?"
+                   if enable else "Remove Orbit's usageIndicators setting from agy?")
+            if not messagebox.askokcancel("Antigravity CLI settings", msg + "\n\n" + str(path), parent=win):
+                return
+            try:
+                configure_indicators(path, enable)
+            except (ValueError, OSError, RecursionError):
+                setup.config(text="Could not update usageIndicators.", fg=COLORS["soon"])
+            else:
+                setup.config(text="Usage indicators updated. Restart agy.")
+                refresh_extras()
+        def toggle_title():
+            from tkinter import messagebox
+            try:
+                _, cfg = feed_settings(path)
+                enable = "title" not in cfg
+            except (ValueError, OSError, RecursionError):
+                setup.config(text="Could not read agy settings.", fg=COLORS["soon"])
+                return
+            msg = ("Show Orbit account label and agent state in the terminal title?"
+                   if enable else "Remove Orbit's terminal title helper from agy?")
+            if not messagebox.askokcancel("Antigravity CLI settings",
+                    msg + "\n\n" + str(path) + "\n\n" + title_config()["title"]["command"], parent=win):
+                return
+            try:
+                configure_title(path, enable)
+            except (ValueError, OSError, RecursionError):
+                setup.config(text="Could not update terminal title setting.", fg=COLORS["soon"])
+            else:
+                setup.config(text="Terminal title updated. Restart agy.")
+                refresh_extras()
+        hpath = hook_path()
+        def toggle_notify():
+            from tkinter import messagebox
+            try:
+                _, hcfg = feed_settings(hpath)
+                stops = (hcfg.get("hooks") or {}).get("Stop") or []
+                enable = {"hooks": [hook_config()]} not in stops
+            except (ValueError, OSError, RecursionError):
+                setup.config(text="Could not read hooks.json.", fg=COLORS["soon"])
+                return
+            msg = ("Enable Linux desktop notifications when an agy turn finishes?"
+                   if enable else "Remove Orbit's notification hook from hooks.json?")
+            if not messagebox.askokcancel("Antigravity hooks",
+                    msg + "\n\n" + str(hpath) + "\n\n" + hook_config()["command"], parent=win):
+                return
+            try:
+                configure_hook(hpath, enable)
+            except (ValueError, OSError, RecursionError):
+                setup.config(text="Could not update hooks.json.", fg=COLORS["soon"])
+            else:
+                setup.config(text="Notification hook updated.")
+                refresh_extras()
+        ind_btn = chip(tk, extras, "Usage indicators", toggle_indicators)
+        ind_btn.pack(side="left")
+        title_btn = chip(tk, extras, "Terminal title", toggle_title)
+        title_btn.pack(side="left", padx=(6, 0))
+        notify_btn = chip(tk, extras, "Desktop alerts", toggle_notify)
+        notify_btn.pack(side="left", padx=(6, 0))
+        def refresh_extras():
+            try:
+                _, cfg = feed_settings(path)
+                ind_on = cfg.get("usageIndicators") == USAGE_INDICATORS
+                ind_btn.config(text="Hide agy indicators" if ind_on else "Show agy indicators", state="normal")
+                if "title" not in cfg:
+                    title_btn.config(text="Connect title", state="normal")
+                elif cfg["title"] == title_config()["title"]:
+                    title_btn.config(text="Disconnect title", state="normal")
+                else:
+                    title_btn.config(text="Custom title kept", state="disabled")
+            except (ValueError, OSError, RecursionError):
+                ind_btn.config(state="disabled")
+                title_btn.config(state="disabled")
+            try:
+                _, hcfg = feed_settings(hpath)
+                stops = (hcfg.get("hooks") or {}).get("Stop") or []
+                on = {"hooks": [hook_config()]} in stops
+                notify_btn.config(text="Disable alerts" if on else "Enable alerts", state="normal")
+            except (ValueError, OSError, RecursionError):
+                notify_btn.config(state="disabled")
+        refresh_extras()
         chip(tk,win,"Done",win.destroy,True).pack(side="right")
         desk.grab(win)
 
@@ -997,7 +1297,7 @@ class AccountPanel:
         if account_id is not None:
             return self.db.execute(sql + "WHERE c.account=? ORDER BY c.updated_at DESC, c.conversation_id ASC LIMIT ?",
                                    (account_id, status_feed.MAX_CONVERSATIONS)).fetchall()
-        return self.db.execute(sql + "ORDER BY c.updated_at DESC, c.conversation_id ASC LIMIT 64").fetchall()
+        return self.db.execute(sql + "ORDER BY c.updated_at DESC, c.conversation_id ASC, c.account ASC").fetchall()
 
     def render_conversations(self, row):
         prev_cid = None
@@ -1017,6 +1317,8 @@ class AccountPanel:
             return
         rows = self.account_conversations(row["id"])
         self.conv_options = list(rows)
+        if hasattr(self, "conv_tab_btn"):
+            self.conv_tab_btn.config(text=f"Conversations ({len(rows)})" if rows else "Conversations")
         self.more.entryconfigure(self.clear_conv_index, state="normal" if rows else "disabled")
         if not rows:
             enabled = preference(self.db, "save_conversations") == "yes"
@@ -1077,6 +1379,24 @@ class AccountPanel:
         if self.busy or not (0 <= index < len(self.conv_options)):
             return
         item = self.conv_options[index]
+        self.resume_cached_conversation(item["conversation_id"])
+
+    def resume_cached_conversation(self, cid):
+        copies = self.db.execute(
+            "SELECT c.conversation_id,c.title,c.project_dir,a.email FROM conversations c "
+            "JOIN accounts a ON a.id=c.account WHERE c.conversation_id=? "
+            "ORDER BY c.updated_at DESC, c.account ASC", (cid,),
+        ).fetchall()
+        if not copies:
+            return
+        if len(copies) == 1:
+            item = copies[0]
+        else:
+            active = (self.cli_email or "").lower()
+            item = next((row for row in copies if active == row["email"].lower()), None)
+            if item is None:
+                self.note.config(text="Resume unavailable: the signed-in agy account has no confirmed copy.")
+                return
         self.resume_conversation(item["conversation_id"], item["project_dir"], item["title"], item["email"])
 
     def resume_conversation(self, cid, project_dir, title="", account_email=None):
@@ -1287,8 +1607,17 @@ class AccountPanel:
             self.group_box.set(self.group)
             alerts = missing = recheck = 0
             active = self.active_email(now)
-            for index, (iid, row) in enumerate(self.rows.items()):
-                _, p = plan_info(row["plan_end"], now)
+            items = list(self.rows.items())
+            if getattr(self, "sort_col", None):
+                items.sort(
+                    key=lambda pair: row_sort_key(
+                        self.sort_col, pair[1], self.reports[pair[0]].get(self.group, {}), now
+                    ),
+                    reverse=self.sort_desc,
+                )
+            for index, (iid, row) in enumerate(items):
+                _, active_end = desk.active_plan(row, now)
+                _, p = plan_info(active_end, now)
                 _, s = deadline(row["session_end"], now)
                 observed = activity(row, now)
                 is_active = active == row["email"].lower()
@@ -1296,13 +1625,14 @@ class AccountPanel:
                 if "late" in (p,s) or "soon" in (p,s):
                     tag = "late" if "late" in (p,s) else "soon"
                     alerts += 1
-                if not row["plan_end"]:
+                if not active_end:
                     missing += 1
                 data=self.reports[iid].get(self.group,{})
                 at=row["quota_at"]
-                balances=[desk.display(data.get(period),at,now) for period in desk.WINDOWS]
+                balances=[desk.display(data.get(period),at,now,keep_stale_amount=True)
+                          for period in desk.WINDOWS]
                 observed=desk.age(now-at)+" ago" if at is not None and at<=now else "No reading"
-                if any(x=="Check again" or x.startswith("Stale") for x in balances):
+                if any(x=="Check again" or x.startswith("Stale") or " (Stale)" in x for x in balances):
                     recheck+=1
                     if tag!="late":
                         tag="soon"
@@ -1375,9 +1705,23 @@ class AccountPanel:
             prof=row["chrome_profile"]
             fact("Browser",short(self.chrome_labels.get(prof,prof),22) if prof else "System browser",
                  "ok" if prof else "neutral")
-            if row["plan_end"]:
-                _, urgency=plan_info(row["plan_end"],now)
-                fact(row["event"] or "Expires",date.fromisoformat(row["plan_end"]).strftime("%d %b %Y"),urgency)
+            def fmt_date(iso):
+                status, urgency = plan_info(iso, now)
+                pretty = date.fromisoformat(iso).strftime("%d %b %Y")
+                if urgency == "soon":
+                    return f"{pretty} ({status})", urgency
+                return pretty, urgency
+            if row["event"]=="Promotion":
+                renew=desk.row_value(row,"plan_renew")
+                end=row["plan_end"]
+                if renew:
+                    fact("Renews",*fmt_date(renew))
+                if end:
+                    fact("Expires",*fmt_date(end))
+                if not renew and not end:
+                    fact("Plan date","Not set","neutral")
+            elif row["plan_end"]:
+                fact(row["event"] or "Expires",*fmt_date(row["plan_end"]))
             else:
                 fact("Plan date","Not set","neutral")
             if row["source"] and row["source"]!="Unspecified":
@@ -1405,7 +1749,16 @@ class AccountPanel:
                     elif stale:
                         value="Stale "+value
                     timing="Check again" if expired else "Reset unknown" if reset is None else "Resets "+when(reset)
-                    line(f"{title}\t{value}\t{timing}","soon" if stale or expired else "ok")
+                    row_tag="soon" if stale or expired else "ok"
+                    frac=quota_fraction(left)
+                    if frac is not None:
+                        if self.detail.compare("end-1c",">","1.0"):
+                            self.detail.insert("end","\n")
+                        self.detail.insert("end",f"{title}\t",row_tag)
+                        self.detail.window_create("end",window=make_quota_bar(self.tk,self.detail,frac,stale or expired))
+                        self.detail.insert("end",f" {value}\t{timing}",row_tag)
+                    else:
+                        line(f"{title}\t{value}\t{timing}",row_tag)
             else:
                 line("No saved quota for this account","accent")
                 if self.pending:
@@ -1575,7 +1928,7 @@ def open_panel(tk, window):
 
 class Overlay:
     def __init__(self, tk, root, path, folder, interval=300):
-        self.root, self.path, self.folder = root, path, folder
+        self.tk, self.root, self.path, self.folder = tk, root, path, folder
         self.interval = interval
         self.job = self.timer = self.check = None
         self.visible = False
@@ -1671,7 +2024,7 @@ class Overlay:
         self.status.config(text="Checking…")
         try:
             self.output = tempfile.TemporaryFile(dir=self.folder)
-            self.job = subprocess.Popen([str(self.path), "usage"], cwd=self.folder,
+            self.job = subprocess.Popen([str(self.path), "usage", "--json"], cwd=self.folder,
                                         stdin=subprocess.DEVNULL, stdout=self.output,
                                         stderr=subprocess.DEVNULL, env=dict(os.environ, NO_COLOR="1"))
         except OSError:
@@ -1697,17 +2050,33 @@ class Overlay:
         self.finish(clean_report(raw))
 
     def finish(self, report):
+        rendered = False
+        self.body.config(state="normal")
+        self.body.delete("1.0", "end")
         if report:
             self.failures = 0
             self.stamp = time.strftime("%H:%M:%S")
             self.status.config(text="Updated " + self.stamp)
+            try:
+                now = int(time.time())
+                _, rows = status_feed.usage_report(json.loads(report), now)
+                for i, (name, left, reset) in enumerate(rows):
+                    if i:
+                        self.body.insert("end", "\n")
+                    frac = quota_fraction(left)
+                    if frac is not None:
+                        self.body.window_create("end", window=make_quota_bar(self.tk, self.body, frac, bg="#192833"))
+                        self.body.insert("end", "  ")
+                    self.body.insert("end", desk.quota_line(name, left, reset, now, now))
+                rendered = True
+            except (ValueError, TypeError, RecursionError):
+                pass
         else:
             self.failures += 1
             self.status.config(text="Unavailable")
             report = "Quota check failed. Verify sign-in and run agy usage in a terminal."
-        self.body.config(state="normal")
-        self.body.delete("1.0", "end")
-        self.body.insert("end", report)
+        if not rendered:
+            self.body.insert("end", report)
         self.body.config(state="disabled")
         self.due = time.monotonic() + min(3600, self.interval * 2**min(self.failures,4))
         self.schedule()

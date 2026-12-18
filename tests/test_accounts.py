@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import orbit
 import orbit_status as status
 
@@ -40,6 +40,32 @@ class TempTest(unittest.TestCase):
 
 
 class Store(TempTest):
+    def test_stale_quota_stays_visible_in_account_list(self):
+        self.populate()
+        p=Mock(group="Gemini")
+        p.list.get_children.return_value=[]
+        p.list.exists.return_value=False
+        p.root.winfo_ismapped.return_value=False
+        p.active_email.return_value=None
+        now=int(time.time())
+        report=fixture()
+        report["quota"]["gemini-5h"]={"remaining_fraction":0}
+        report["quota"]["gemini-weekly"]={"remaining_fraction":.8}
+        with orbit.open_directory(self.file) as p.db, patch("orbit.time.time",return_value=now):
+            orbit.AccountPanel.refresh(p)
+            self.assertEqual(p.list.insert.call_args.kwargs["values"][3:5], ("-", "-"))
+            status.record(p.db,report,now-3600)
+            orbit.AccountPanel.refresh(p)
+            row=p.list.insert.call_args.kwargs
+            self.assertEqual(row["values"][3:5], ("0.0% (Stale)", "80.0% (Stale)"))
+            self.assertEqual(row["tags"], ("soon",))
+
+            report["quota"]["gemini-5h"]["remaining_fraction"]=.45
+            status.record(p.db,report,now)
+            p.list.exists.return_value=True
+            orbit.AccountPanel.refresh(p)
+            self.assertEqual(p.list.item.call_args.kwargs["values"][3], "45.0%")
+
     def test_migration_and_commit(self):
         self.file.parent.mkdir()
         db = sqlite3.connect(self.file)
@@ -70,7 +96,7 @@ class Store(TempTest):
         before=fixture()
         proc=subprocess.run(["/bin/sh","-c",cfg["command"]],env=dict(os.environ,HOME=str(self.home)),
                             text=True,input=json.dumps(before),capture_output=True,check=True)
-        self.assertEqual(proc.stdout.strip(),"Orbit | Linked")
+        self.assertEqual(proc.stdout.strip(),"Orbit · Test | Wk 80.0%")
         self.assertNotIn(b'IGNORE_THIS',self.file.read_bytes())
         self.assertNotIn("IGNORE_THIS",proc.stdout+proc.stderr)
         with orbit.open_directory(self.file) as db:
@@ -186,10 +212,11 @@ class Gate(TempTest):
         def send(data):
             return subprocess.run(cmd,env=env,input=json.dumps(data),text=True,
                                   capture_output=True,check=True).stdout.strip()
-        self.assertEqual(send(fixture()),"Orbit | Linked")
+        first=send(fixture())
+        self.assertEqual(first,"Orbit · Test | Wk 80.0%")
         stamp=self.file.parent/"status.tick"
         self.assertEqual(stamp.stat().st_mode & 0o777,0o600)
-        self.assertEqual(send({}),"Orbit | Cached")
+        self.assertEqual(send({}),first)
         stamp.write_text("0 1\n")
         self.assertEqual(send({}),"Orbit | No identity")
         self.assertNotIn("IGNORE_THIS",stamp.read_text())

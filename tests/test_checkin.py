@@ -90,6 +90,18 @@ class Readings(Base):
         self.assertNotIn("100%", desk.quota_line("x","100%",400,20,410))
         self.assertIn("Stale 28%", desk.quota_line("x","28%",None,1,3601))
 
+    def test_account_list_keeps_last_stale_amount(self):
+        def cell(reading, captured, now):
+            return desk.display(reading, captured, now, keep_stale_amount=True)
+
+        self.assertEqual(cell(("0.0%", None), 1, 3601), "0.0% (Stale)")
+        self.assertEqual(cell(("28%", 800), 1, 800), "28% (Stale)")
+        self.assertEqual(cell(("51%", 4201), 1, 3601), "51% (Stale)  /  10m")
+        self.assertEqual(cell(("67%", None), 3600, 3601), "67%")
+        self.assertEqual(cell(None, None, 3601), "-")
+        self.assertEqual(cell(("", None), 1, 3601), "Stale")
+        self.assertEqual(cell(("", 800), 1, 800), "Check again")
+
     def test_migrate_05(self):
         self.file.parent.mkdir()
         db = sqlite3.connect(self.file)
@@ -139,7 +151,7 @@ class Readings(Base):
         def send(payload):
             proc=subprocess.run(cmd,input=json.dumps(payload),env=dict(os.environ,HOME=str(self.home)),
                                 capture_output=True,check=True,text=True)
-            self.assertIn("Linked",proc.stdout)
+            self.assertIn("Orbit · ",proc.stdout)
         send(status())
         tick=self.file.parent/"status.tick"
         self.assertFalse(tick.exists())
@@ -161,6 +173,48 @@ class Readings(Base):
         self.assertNotIn(b"DO_NOT_STORE",self.file.read_bytes())
         self.assertEqual(db.execute("SELECT count(quota_json) FROM accounts").fetchone()[0],1)
         self.assertEqual(db.execute("SELECT count(last_seen) FROM accounts").fetchone()[0],0)
+
+    def test_promotion_shows_nearer_date(self):
+        db = self.connect()
+        orbit.bulk(db, EMAIL, "g")
+        now = desk.local_stamp(datetime.date(2030, 5, 1), 12, 0)
+        # Renews nearer than Expires
+        desk.commit(db, 1, ("2030-07-01", "Promotion", "AI Pro", "Google One", None, "2030-05-10"))
+        row = db.execute("SELECT * FROM accounts WHERE id=1").fetchone()
+        self.assertEqual(desk.active_plan(row, now), ("Renews", "2030-05-10"))
+        self.assertEqual(desk.plan_label(row, now), "Renews 10 May")
+        # Expires nearer than Renews
+        desk.commit(db, 1, ("2030-05-05", "Promotion", "AI Pro", "Google One", None, "2030-06-01"))
+        row = db.execute("SELECT * FROM accounts WHERE id=1").fetchone()
+        self.assertEqual(desk.active_plan(row, now), ("Expires", "2030-05-05"))
+        self.assertEqual(desk.plan_label(row, now), "Expires 05 May (4d left)")
+        # Same day prefers Expires
+        desk.commit(db, 1, ("2030-05-01", "Promotion", "AI Pro", "Google One", None, "2030-05-01"))
+        row = db.execute("SELECT * FROM accounts WHERE id=1").fetchone()
+        self.assertEqual(desk.plan_label(row, now), "Expires today")
+        # Past Renews + future Expires prompts Review renewal
+        desk.commit(db, 1, ("2030-07-01", "Promotion", "AI Pro", "Google One", None, "2030-04-20"))
+        row = db.execute("SELECT * FROM accounts WHERE id=1").fetchone()
+        self.assertEqual(desk.plan_label(row, now), "Review renewal")
+        # Past Expires overrides past Renews
+        desk.commit(db, 1, ("2030-04-25", "Promotion", "AI Pro", "Google One", None, "2030-04-20"))
+        row = db.execute("SELECT * FROM accounts WHERE id=1").fetchone()
+        self.assertEqual(desk.plan_label(row, now), "Past end")
+        # Single date or neither set
+        desk.commit(db, 1, (None, "Promotion", "AI Pro", "Google One", None, "2030-05-12"))
+        row = db.execute("SELECT * FROM accounts WHERE id=1").fetchone()
+        self.assertEqual(desk.plan_label(row, now), "Renews 12 May")
+        desk.commit(db, 1, (None, "Promotion", "AI Pro", "Google One", None, None))
+        row = db.execute("SELECT * FROM accounts WHERE id=1").fetchone()
+        self.assertEqual(desk.plan_label(row, now), "Set date")
+        # Switching away from Promotion clears plan_renew
+        desk.commit(db, 1, ("2030-06-01", "Promotion", "AI Pro", "Google One", None, "2030-05-15"))
+        desk.commit(db, 1, ("2030-06-01", "Expires", "AI Pro", "Google One", None, "2030-05-15"))
+        row = db.execute("SELECT * FROM accounts WHERE id=1").fetchone()
+        self.assertIsNone(row["plan_renew"])
+        # Invalid renew date rejected
+        with self.assertRaises(ValueError):
+            desk.commit(db, 1, ("2030-06-01", "Promotion", "AI Pro", "Google One", None, "2030-02-29"))
 
     def test_local_dates(self):
         self.assertEqual(desk.countdown(100,2,5,30),192700)

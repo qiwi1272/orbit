@@ -1,6 +1,15 @@
 # Changes
 
-## 0.12 · Unreleased
+## 0.13 · 2026-12-18
+
+- Keep the last stale quota amount visible in the account list (e.g. `0.0% (Stale)`) instead of hiding the number, and deduplicate cached conversation headers by `conversation_id` while requiring a confirmed signed-in account match before resuming shared IDs.
+- Cap bulk account import (`Import list`) at 10 email addresses instead of 500.
+- Add a **Promotion** plan event combining **Renews** and **Expires** dates (`plan_renew` + `plan_end`), displaying the nearer date in the account table and both dates in Account details.
+- Highlight plan/promotion dates within 7 days with an explicit `(Nd left)` countdown while keeping farther dates clean.
+- Upgrade `agy` integrations: render live account label, active model group quota, reset countdown, and 7-day plan warnings directly in `agy`'s `statusLine` (cached in `status.line` during the 60s gate without flickering), plus opt-in Settings controls for `agy`'s built-in `usageIndicators`, a terminal window `title` helper (`orbit_title.py`), and Linux desktop notification hooks (`orbit_notify.py`).
+- Polish the Tk UI: fold Conversations into a tabbed **Quota | Conversations** details pane, add inline color-coded quota progress bars in Account details and `--overlay` (now using `agy usage --json` with text fallback), clickable column sorting, and a right-click row context menu.
+
+## 0.12 · 2026-12-17
 
 - Focus Orbit strictly on the Antigravity CLI (`agy`): remove Antigravity Desktop/IDE guidance, non-`agy` app discovery (`Open with`), Gemini CLI JSON importer (`--gemini-stats`), Enterprise SSO help stubs, legacy `--terminal`/`--accounts` stdin menus, duplicated date inputs in Edit account, and the manual Quota reminder field.
 - Add a direct **Open agy** button, opt-in recent conversation header caching from the `agy` status line (up to 8 headers per account, off by default), an inline **Conversations** bar with `agy --resume` (plus an active-account mismatch warning), and a detachable searchable Conversation Selector window.

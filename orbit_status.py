@@ -213,17 +213,113 @@ def record(db, data, now):
     return "Linked"
 
 
-def stamp(folder):
-    # One rotating, owner-only file. Contains a Linux parent PID and uptime.
+STATUS_GROUPS = {"gemini": "Gemini", "3p": "Claude / GPT"}
+
+
+def _short_age(seconds):
+    minutes = max(0, int(seconds) // 60)
+    if minutes < 1:
+        return "<1m"
+    if minutes >= 1440:
+        return f"{minutes // 1440}d {minutes % 1440 // 60}h"
+    if minutes >= 60:
+        return f"{minutes // 60}h {minutes % 60}m"
+    return f"{minutes}m"
+
+
+def _plan_warning(event, plan_end, plan_renew, now):
+    """Return a short warning string only when a plan/promo date is <=7 days away or overdue."""
+    event = event or "Expires"
+    today = datetime.datetime.fromtimestamp(now).date()
+    kind, iso = None, None
+    if event == "Promotion":
+        if plan_end:
+            try:
+                if datetime.date.fromisoformat(plan_end) < today:
+                    kind, iso = "Expires", plan_end
+            except ValueError:
+                pass
+        if not iso:
+            cands = []
+            for k, val in (("Renews", plan_renew), ("Expires", plan_end)):
+                if val:
+                    try:
+                        cands.append((datetime.date.fromisoformat(val), 0 if k == "Expires" else 1, k, val))
+                    except ValueError:
+                        pass
+            if cands:
+                _, _, kind, iso = min(cands)
+    elif plan_end:
+        kind, iso = event, plan_end
+    if not iso:
+        return ""
+    try:
+        day = datetime.date.fromisoformat(iso)
+    except ValueError:
+        return ""
+    delta = (day - today).days
+    if delta < 0:
+        return "Review renewal" if kind == "Renews" else "Past end"
+    if delta == 0:
+        return f"{kind} today"
+    if delta <= 7:
+        return f"{kind} {day.strftime('%d %b')} ({delta}d left)"
+    return ""
+
+
+def format_status_line(db, payload, now):
+    """Render a compact single-line status for agy's TUI statusLine."""
+    email = plain(payload.get("email"), 254) if isinstance(payload, dict) else ""
+    if not email:
+        return "Orbit | Linked"
+    cols = {r[1] for r in db.execute("PRAGMA table_info(accounts)")}
+    renew_col = "plan_renew" if "plan_renew" in cols else "NULL AS plan_renew"
+    rows = db.execute(
+        f"SELECT label, event, plan_end, {renew_col}, quota_json FROM accounts WHERE email=? LIMIT 2",
+        (email,),
+    ).fetchall()
+    if len(rows) != 1:
+        return "Orbit | Linked"
+    label, event, plan_end, plan_renew, quota_json = rows[0]
+    pref = db.execute("SELECT value FROM preferences WHERE name='group'").fetchone()
+    preferred = (pref[0] if pref and pref[0] else "Gemini")
+    live = limits(payload.get("quota"), now) if isinstance(payload, dict) else []
+    if not live and quota_json:
+        try:
+            live = json.loads(quota_json)
+        except ValueError:
+            live = []
+    grouped = {}
+    for name, left, reset in live:
+        base, _, period = name.rpartition("-")
+        if base and period in ("5h", "weekly"):
+            gname = STATUS_GROUPS.get(base, base)
+            grouped.setdefault(gname, {})[period] = (left, reset)
+    chosen = grouped.get(preferred) or (next(iter(grouped.values())) if grouped else {})
+    parts = []
+    for key, tag in (("5h", "5h"), ("weekly", "Wk")):
+        if key in chosen:
+            left, reset = chosen[key]
+            piece = f"{tag} {left or '?'}"
+            if key == "5h" and reset is not None and reset > now:
+                piece += f" ({_short_age(reset - now)})"
+            parts.append(piece)
+    warn = _plan_warning(event, plan_end, plan_renew, now)
+    if warn:
+        parts.append(warn)
+    head = "Orbit · " + (plain(label, 24) or email.split("@")[0][:24])
+    return f"{head} | {' · '.join(parts)}" if parts else head
+
+
+def _atomic_write(folder, filename, text):
     tmp = None
     try:
-        with open("/proc/uptime", encoding="ascii") as clock:
-            now = int(float(clock.read().split()[0]))
-        with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as handle:
+        with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False, encoding="utf-8") as handle:
             tmp = handle.name
-            print(os.getppid(), now, file=handle)
-        os.replace(tmp, os.path.join(folder,"status.tick"))
-    except (OSError, ValueError, IndexError):
+            handle.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, os.path.join(folder, filename))
+    except OSError:
         if tmp:
             try:
                 os.unlink(tmp)
@@ -231,9 +327,21 @@ def stamp(folder):
                 pass
 
 
+def stamp(folder, line=None):
+    # One rotating, owner-only file. Contains a Linux parent PID and uptime.
+    try:
+        with open("/proc/uptime", encoding="ascii") as clock:
+            now = int(float(clock.read().split()[0]))
+        _atomic_write(folder, "status.tick", f"{os.getppid()} {now}\n")
+        if line:
+            _atomic_write(folder, "status.line", line + "\n")
+    except (OSError, ValueError, IndexError):
+        pass
+
+
 def main():
     # The client supplies other metadata too. Never log stdin or open paths from it.
-    result = "No update"
+    output = "Orbit | No update"
     try:
         raw = sys.stdin.buffer.read(MAX_INPUT + 1)
         file = os.path.expanduser("~/.orbit-agy/accounts.sqlite3")
@@ -243,13 +351,17 @@ def main():
                 payload = json.loads(raw)
                 now = int(time.time())
                 result = record(db, payload, now)
-                if result == "Linked" and "--gate" in sys.argv and db.total_changes and limits(payload.get("quota"), now):
-                    stamp(os.path.dirname(file))
+                if result == "Linked":
+                    output = format_status_line(db, payload, now)
+                    if "--gate" in sys.argv and db.total_changes and limits(payload.get("quota"), now):
+                        stamp(os.path.dirname(file), output)
+                else:
+                    output = "Orbit | " + result
             finally:
                 db.close()
     except (OSError, sqlite3.Error, ValueError, OverflowError, RecursionError):
         pass
-    print("Orbit | " + result)
+    print(output)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ bottom bar**. Login instructions, results and errors stay visible.
 
 ## Compare five accounts
 
-1. Choose **Import list**. Paste 1–500 addresses separated by lines, commas, spaces
+1. Choose **Import list**. Paste 1–10 addresses separated by lines, commas, spaces
    or semicolons. Reimporting keeps existing labels and dates. Use **Edit account**
    to rename a row, choose its Chrome profile, or remove it.
 2. Install the official [Antigravity CLI](https://antigravity.google/docs/install/)
@@ -61,8 +61,10 @@ if your client supports it. Avoid posting unredacted CLI output.
 ## Fill in dates without typing
 
 Select **Set dates**, double-click the account, or press **Ctrl+K**.
-Choose a plan, a source and one event (**Expires**, **Renews** or **Trial
-ends**). Click **Choose date** to open the calendar. Track the next relevant
+Choose a plan, a source and one event (**Expires**, **Renews**, **Trial
+ends** or **Promotion**). **Promotion** takes both an **Expires** date and a
+**Renews** date and displays the nearer one in the table. Click **Choose date**
+to open the calendar. Track the next relevant
 event for each account. These fields are reminders you supply. The CLI's
 tier label alone cannot establish a billing date.
 

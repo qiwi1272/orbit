@@ -25,6 +25,8 @@ class PanelFirst(unittest.TestCase):
         self.assertEqual(orbit.bulk(self.db,batch),10)
         self.assertEqual(orbit.bulk(self.db,batch),0)
         with self.assertRaises(ValueError):
+            orbit.bulk(self.db,",".join(f"extra{i}@example.org" for i in range(11)))
+        with self.assertRaises(ValueError):
             orbit.bulk(self.db,"demo@example.org bad")
         self.assertEqual(self.db.execute("SELECT count(*) FROM accounts").fetchone()[0],10)
 
