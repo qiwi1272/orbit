@@ -74,6 +74,7 @@ requests.
 | `orbit-ctl context` | Identify the target, session, group and capacity. |
 | `orbit-ctl install-kit` | Install the launcher and agent guidance on this machine. |
 | `orbit-ctl capabilities` | Check daemon identity, version, role and features. |
+| `orbit-ctl settings` | Inspect effective settings or update selected daemon defaults. |
 | `orbit-ctl shared` | Inspect background servers and worker headroom. |
 | `orbit-ctl fleet` | Compare daemon availability and session counts. |
 | `orbit-ctl remotes` | Manage profiles or print an SSH forward. |
@@ -93,6 +94,8 @@ requests.
 | `orbit-ctl export` | Save portable metadata for the entire daemon. |
 | `orbit-ctl import` | Preview a restore before applying it. |
 | `orbit-ctl worktrees` | Inspect project checkouts and branch state. |
+| `orbit-ctl git-remotes` | Compare HEAD with a locally tracked branch and list unpushed commits. |
+| `orbit-ctl files` | List a project directory or preview a file in a selected checkout. |
 | `orbit-ctl prune` | Preview clean orphaned worktrees. |
 | `orbit-ctl kill` | Signal an explicitly authorized session. |
 | `orbit-ctl restart` | Relaunch an exited session with a new ID. |

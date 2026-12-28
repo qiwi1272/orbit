@@ -1,21 +1,24 @@
-"""Offline Forgejo contract tests using fictional credentials and a loopback server."""
+"""Offline Forgejo, Gitea and local Git tests using fictional credentials."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import warnings
 
 from orbit_lib import orbit_forgejo as forgejo
 
 
 TOKEN = "fictional-test-pat"
 SCRIPT = str(Path(forgejo.__file__).resolve())
-LAN_URL = "http://192.168.1.20:3000"
+LAN_HOST = forgejo._PRIVATE[2].network_address + 1
+LAN_URL = f"http://{LAN_HOST}:3000"
 SLUG = "owner/app"
 REPO = "/api/v1/repos/" + SLUG
 VERSION = "/api/v1/version"
@@ -24,9 +27,10 @@ SHA = "abcd012345" * 4
 
 class ConfigTests(unittest.TestCase):
     def test_lan_urls(self):
+        first, second, _ = forgejo._PRIVATE
         for url in (LAN_URL, "http://127.0.0.1", "https://[::1]:443",
-                    "http://localhost", "https://172.16.0.1", "http://172.31.255.254",
-                    "http://10.1.2.3/git"):
+                    "http://localhost", f"https://{second.network_address + 1}",
+                    f"http://{second.broadcast_address - 1}", f"http://{first.network_address + 1}/git"):
             with self.subTest(url=url):
                 self.assertEqual(forgejo.validate_base_url(url + "/"), url)
 
@@ -34,7 +38,7 @@ class ConfigTests(unittest.TestCase):
         for url in ("file:///tmp/git", "ftp://localhost", "http://example.org",
                     "http://8.8.8.8", "http://172.32.0.1", "http://172.15.255.255",
                     "http://192.169.0.1", "http://169.254.1.1", "http://0.0.0.0",
-                    "http://[fd00::1]", "http://[::1]example.org", "http://192.168.1.20.example.org",
+                    "http://[fd00::1]", "http://[::1]example.org", f"http://{LAN_HOST}.example.org",
                     "http://user:pass@localhost", "http://@localhost", "http://localhost?",
                     "http://localhost/?a=b", "http://localhost/#", "http://localhost#fragment",
                     "http://localhost:0", "http://localhost:65536", "http://local\nhost"):
@@ -54,11 +58,12 @@ class ConfigTests(unittest.TestCase):
                 patch.object(forgejo.shutil, "which") as which:
             which.return_value = "/bin/mullvad-exclude"
             self.assertEqual(forgejo.load_config(), {
-                "base_url": "", "repos": (),
+                "base_url": "", "repos": (), "provider": "auto",
                 "token_path": Path.home() / ".orbit-agy/forgejo.token", "use_mullvad_exclude": False,
             })
             os.environ.update(ORBIT_FORGEJO_URL=LAN_URL + "/",
                               ORBIT_FORGEJO_REPOS="owner/app, owner/contracts",
+                              ORBIT_FORGEJO_PROVIDER="forgejo",
                               ORBIT_FORGEJO_TOKEN_FILE="/tmp/fictional.token")
             self.assertFalse(forgejo.load_config()["use_mullvad_exclude"])
             os.environ["ORBIT_MULLVAD_EXCLUDE"] = "true"
@@ -67,6 +72,7 @@ class ConfigTests(unittest.TestCase):
             os.environ["ORBIT_MULLVAD_EXCLUDE"] = "1"
             self.assertEqual(forgejo.load_config(), {
                 "base_url": LAN_URL, "repos": ("owner/app", "owner/contracts"),
+                "provider": "forgejo",
                 "token_path": Path("/tmp/fictional.token"), "use_mullvad_exclude": True,
             })
             which.return_value = None
@@ -78,11 +84,63 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 forgejo.load_config()
 
+    def test_settings_config(self):
+        settings = {
+            "forgejo_url": LAN_URL + "/", "forgejo_provider": "gitea",
+            "forgejo_token_path": "/tmp/fictional.token", "use_mullvad_exclude": True,
+        }
+        with patch.object(forgejo.shutil, "which", return_value="/bin/mullvad-exclude") as which:
+            for repos in ([SLUG, "owner/contracts"], "owner/app, owner/contracts"):
+                with self.subTest(repos=repos):
+                    config = forgejo.load_config(settings={**settings, "forgejo_repos": repos})
+                    self.assertEqual(config, {
+                        "base_url": LAN_URL, "repos": (SLUG, "owner/contracts"), "provider": "gitea",
+                        "token_path": Path("/tmp/fictional.token"), "use_mullvad_exclude": True,
+                    })
+                    self.assertEqual(forgejo.ForgejoClient(**config).provider, "gitea")
+            which.return_value = None
+            self.assertFalse(forgejo.load_config(settings=settings)["use_mullvad_exclude"])
+
+    def test_settings_defaults_and_validation(self):
+        with patch.dict(os.environ, {"ORBIT_FORGEJO_URL": LAN_URL, "ORBIT_FORGEJO_REPOS": SLUG,
+                                     "ORBIT_FORGEJO_PROVIDER": "git", "ORBIT_MULLVAD_EXCLUDE": "1",
+                                     "ORBIT_FORGEJO_TOKEN_FILE": "/tmp/fictional.token"}), \
+                patch.object(forgejo.shutil, "which") as which:
+            self.assertEqual(forgejo.load_config(settings={}), {
+                "base_url": "", "repos": forgejo.DEFAULT_REPOS, "provider": "auto",
+                "token_path": forgejo.DEFAULT_TOKEN_PATH, "use_mullvad_exclude": False,
+            })
+            config = forgejo.load_config(settings={"forgejo_url": LAN_URL, "use_mullvad_exclude": False})
+            self.assertFalse(config["use_mullvad_exclude"])
+            which.assert_not_called()
+        for invalid in ({"forgejo_url": "https://example.org"}, {"forgejo_repos": ["team/.."]},
+                        {"forgejo_repos": "owner/app, invalid"}, {"forgejo_provider": "other"}):
+            with self.subTest(settings=invalid), self.assertRaises(ValueError):
+                forgejo.load_config(settings=invalid)
+
     def test_client_requires_url_and_opt_in_for_helper(self):
         with patch.object(forgejo.shutil, "which") as which:
             forgejo.ForgejoClient(LAN_URL, repos=[SLUG])
             forgejo.ForgejoClient(use_mullvad_exclude=True)
             which.assert_not_called()
+
+    def test_providers_and_defaults(self):
+        self.assertEqual(forgejo.PROVIDERS, ("auto", "forgejo", "gitea", "git"))
+        client = forgejo.ForgejoClient()
+        self.assertEqual((client.provider, client.base_url, client.repos), ("auto", "", ()))
+        for invalid in ("", "GITEA", "other", None, 1):
+            with self.subTest(provider=invalid), self.assertRaises(ValueError):
+                forgejo.ForgejoClient(provider=invalid)
+
+    def test_git_provider_never_uses_forge_credentials_or_http(self):
+        client = forgejo.ForgejoClient(LAN_URL, repos=[SLUG], provider="git")
+        with patch.object(forgejo, "load_token") as read, patch.object(forgejo, "_http_get") as get:
+            for response in (client.status(), client.summary()):
+                self.assertEqual(response["provider"], "git")
+                self.assertFalse(response["reachable"])
+            self.assertTrue(client.repo_summary(SLUG)["error"])
+            read.assert_not_called()
+            get.assert_not_called()
 
     def test_unconfigured_forgejo_skips_credentials_and_network(self):
         message = "Set ORBIT_FORGEJO_URL and ORBIT_FORGEJO_REPOS on the Orbit host."
@@ -130,6 +188,228 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as exc:
                     forgejo.load_token(path)
                 self.assertNotIn(TOKEN, str(exc.exception))
+
+
+class RemoteURLTests(unittest.TestCase):
+    def test_scp_query_split_has_no_deprecation_warning(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            clean = forgejo.sanitize_remote_url("git@host:team/app.git?query#fragment")
+        self.assertEqual(clean, "host:team/app.git")
+        self.assertFalse([w for w in caught if issubclass(w.category, DeprecationWarning)])
+
+    def test_sanitize_remote_url(self):
+        for raw, expected in (
+            (f"https://user:{TOKEN}@git.example.org:8443/org/app.git", "https://git.example.org:8443/org/app.git"),
+            (f"http://{TOKEN}@localhost/project", "http://localhost/project"),
+            (f"//user:{TOKEN}@localhost/project", "//localhost/project"),
+            (f"https://user:p%40ss@host/app?token={TOKEN}#private", "https://host/app"),
+            (f"ssh://user:{TOKEN}@[::1]:2222/team/app", "ssh://[::1]:2222/team/app"),
+            ("ssh://git@host/team/app", "ssh://host/team/app"),
+            ("git@host:team/app.git", "host:team/app.git"),
+            (f"user:{TOKEN}@host:team/app.git", "host:team/app.git"),
+            ("git@[::1]:team/app", "[::1]:team/app"),
+            ("git://git.example.org/app", "git://git.example.org/app"),
+            ("file:///repo.git", "file:///repo.git"),
+            ("../other repo", "../other repo"),
+            ("", ""),
+        ):
+            with self.subTest(expected=expected):
+                clean = forgejo.sanitize_remote_url(raw)
+                self.assertEqual(clean, expected)
+                self.assertNotIn(TOKEN, clean)
+                self.assertEqual(forgejo.sanitize_remote_url(clean), clean)
+
+    def test_unparseable_remote_credentials_do_not_escape(self):
+        for raw in (f"https://user:{TOKEN}@[broken/repo", f"ssh://{TOKEN}@host:bad/repo",
+                    f"https://user:{TOKEN}\n@host/repo", f"ext::helper {TOKEN}"):
+            self.assertNotIn(TOKEN, forgejo.sanitize_remote_url(raw))
+
+
+@unittest.skipUnless(shutil.which("git"), "requires local Git")
+class GitRemoteTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "seed"
+        self.root.mkdir()
+        self.git("init", "-q")
+
+    def git(self, *args):
+        env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file"}
+        return subprocess.run(
+            ["git", "-C", str(self.root), "-c", "core.hooksPath=" + os.devnull,
+             "-c", "init.defaultBranch=main", "-c", "user.name=Test",
+             "-c", "user.email=test@example.invalid", *args],
+            shell=False, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            check=True, text=True, encoding="utf-8", timeout=5,
+        ).stdout.strip()
+
+    def commit(self, subject):
+        self.git("commit", "--allow-empty", "-q", "-m", subject)
+        return self.git("rev-parse", "HEAD")
+
+    def clone_from_bare(self):
+        # Two filesystem-only clones establish real tracking refs without a push.
+        self.release = self.commit("Initial")
+        self.git("branch", "release/v1")
+        self.main = self.commit("On main")
+        self.bare = self.base / "remote.git"
+        checkout = self.base / "working copy"
+        self.git("clone", "-q", "--local", "--bare", ".", str(self.bare))
+        self.git("clone", "-q", "--local", str(self.bare), str(checkout))
+        self.root = checkout
+
+    def test_empty_untracked_and_detached(self):
+        self.assertEqual(forgejo.inspect_git_remotes(str(self.root)), {
+            "root": str(self.root), "branch": "main", "head_sha": None, "short_sha": None,
+            "upstream": None, "ahead": 0, "behind": 0, "remotes": [], "unpushed_commits": [],
+        })
+        selected = forgejo.select_git_remote_summary(self.root)
+        self.assertIsNone(selected["remote"])
+        self.assertIsNone(selected["remote_ref"])
+        head = self.commit("Local only")
+        for branch in ("main", None):
+            with self.subTest(branch=branch):
+                if branch is None:
+                    self.git("checkout", "-q", "--detach")
+                data = forgejo.inspect_git_remotes(self.root)
+                self.assertEqual(data["branch"], branch)
+                self.assertEqual(data["head_sha"], head)
+                self.assertIsNone(data["upstream"])
+                self.assertEqual((data["ahead"], data["behind"]), (0, 0))
+                self.assertEqual(data["unpushed_commits"], [])
+
+    def test_tracking_behind_divergence_and_ten_commit_preview(self):
+        self.clone_from_bare()
+        data = forgejo.inspect_git_remotes(self.root)
+        self.assertEqual(data["remotes"], [
+            {"name": "origin", "fetch_url": str(self.bare), "push_url": str(self.bare),
+             "is_local_or_lan": True},
+        ])
+        self.assertEqual(data["upstream"], "origin/main")
+        self.assertEqual((data["ahead"], data["behind"]), (0, 0))
+        self.assertEqual(data["unpushed_commits"], [])
+        self.git("checkout", "-q", "-b", "topic", self.release)
+        self.git("branch", "--set-upstream-to=origin/main")
+        data = forgejo.inspect_git_remotes(self.root)
+        self.assertEqual((data["ahead"], data["behind"]), (0, 1))
+        self.assertEqual(data["unpushed_commits"], [])
+        commits = []
+        for index in range(12):
+            subject = f"Local {index} ✓"
+            sha = self.commit(subject + "\n\nBody")
+            commits.append({"sha": sha, "short_sha": sha[:8], "subject": subject})
+        data = forgejo.inspect_git_remotes(self.root)
+        self.assertEqual(data["branch"], "topic")
+        self.assertEqual(data["head_sha"], sha)
+        self.assertEqual(data["short_sha"], sha[:8])
+        self.assertEqual((data["ahead"], data["behind"]), (12, 1))
+        self.assertEqual(data["unpushed_commits"], commits[::-1][:10])
+        selected = forgejo.select_git_remote_summary(self.root)
+        self.assertEqual((selected["remote"], selected["branch"]), ("origin", "main"))
+        self.assertEqual(selected["unpushed_commits"], data["unpushed_commits"])
+
+    def test_chosen_tracking_branch_is_exact_and_does_not_change_checkout(self):
+        self.clone_from_bare()
+        self.git("remote", "rename", "origin", "team")
+        self.git("remote", "add", "origin", "https://git.example.org/team/app")
+        head = self.commit("Local")
+        default = forgejo.select_git_remote_summary(self.root)
+        self.assertEqual((default["remote"], default["branch"]), ("team", "main"))
+        self.assertEqual(default["remote_sha"], self.main)
+        self.assertEqual((default["ahead"], default["behind"]), (1, 0))
+        other = forgejo.select_git_remote_summary(self.root, remote="team", branch="release/v1")
+        self.assertEqual(other["remote_ref"], "refs/remotes/team/release/v1")
+        self.assertEqual(other["remote_sha"], self.release)
+        self.assertEqual(other["upstream"], "team/release/v1")
+        self.assertEqual((other["ahead"], other["behind"]), (2, 0))
+        self.assertEqual([c["sha"] for c in other["unpushed_commits"]], [head, self.main])
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("rev-parse", "@{upstream}"), self.main)
+        self.git("tag", "origin/main", self.main)
+        missing = forgejo.select_git_remote_summary(self.root, remote="origin", branch="main")
+        self.assertIsNone(missing["remote_sha"])
+        self.assertIsNone(missing["upstream"])
+        self.assertEqual((missing["ahead"], missing["behind"]), (0, 0))
+        self.assertEqual(missing["unpushed_commits"], [])
+
+    def test_gone_upstream_does_not_select_an_unrelated_branch(self):
+        self.clone_from_bare()
+        self.git("branch", "--set-upstream-to=origin/release/v1")
+        self.git("update-ref", "-d", "refs/remotes/origin/release/v1")
+        data = forgejo.select_git_remote_summary(self.root)
+        self.assertEqual(data["remote_ref"], "refs/remotes/origin/release/v1")
+        self.assertIsNone(data["remote_sha"])
+        self.assertEqual(data["unpushed_commits"], [])
+
+    def test_urls_in_merge_subjects_are_sanitized(self):
+        self.clone_from_bare()
+        message = self.base / "message"
+        message.write_text(f"Merge from https://user:{TOKEN}@git.example.org/app\n", encoding="utf-8")
+        self.git("commit", "--allow-empty", "-q", "-F", str(message))
+        data = forgejo.inspect_git_remotes(self.root)
+        self.assertNotIn(TOKEN, json.dumps(data))
+        self.assertEqual(data["unpushed_commits"][0]["subject"], "Merge from https://git.example.org/app")
+
+    def test_invalid_root_and_selection(self):
+        with self.assertRaises(ValueError):
+            forgejo.inspect_git_remotes(self.base)
+        self.clone_from_bare()
+        for remote in ("missing", "", "--all"):
+            with self.subTest(remote=remote), self.assertRaises(ValueError):
+                forgejo.select_git_remote_summary(self.root, remote=remote)
+        for branch in ("", "-a", "x..y", "x//y", "a^", "x@{1}", "a\0b", "../main"):
+            with self.subTest(branch=branch), self.assertRaises(ValueError):
+                forgejo.select_git_remote_summary(self.root, branch=branch)
+
+    def test_redaction_and_lan_classification_for_both_urls(self):
+        with (self.root / ".git/config").open("a", encoding="utf-8") as config:
+            config.write(f'[remote "public"]\n\turl = https://user:{TOKEN}@git.example.org/team/app\n'
+                         f'\tpushurl = ssh://user:{TOKEN}@git.example.org:2222/team/app\n'
+                         f'[remote "lan"]\n\turl = {LAN_URL}/app?token={TOKEN}\n'
+                         f'[remote "mixed"]\n\turl = git@localhost:team/app\n'
+                         f'\tpushurl = https://{TOKEN}@git.example.org/team/app\n')
+        data = forgejo.inspect_git_remotes(self.root)
+        self.assertNotIn(TOKEN, json.dumps(data))
+        remotes = {row["name"]: row for row in data["remotes"]}
+        self.assertEqual(remotes["public"], {
+            "name": "public", "fetch_url": "https://git.example.org/team/app",
+            "push_url": "ssh://git.example.org:2222/team/app", "is_local_or_lan": False,
+        })
+        self.assertEqual(remotes["lan"]["fetch_url"], LAN_URL + "/app")
+        self.assertTrue(remotes["lan"]["is_local_or_lan"])
+        self.assertFalse(remotes["mixed"]["is_local_or_lan"])
+
+    def test_git_environment_and_read_only_commands(self):
+        self.clone_from_bare()
+        self.commit("Preview")
+        with patch.dict(os.environ, GIT_DIR=str(self.bare), GIT_CONFIG_COUNT="42"), \
+                patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            self.assertEqual(forgejo.inspect_git_remotes(self.root)["ahead"], 1)
+            self.assertEqual(forgejo.select_git_remote_summary(self.root)["ahead"], 1)
+        for args, kwargs in run.call_args_list:
+            argv, = args
+            self.assertEqual(argv[:5], ["git", "-C", str(self.root), "-c", "core.hooksPath=" + os.devnull])
+            self.assertIn(argv[5], ("remote", "rev-parse", "symbolic-ref", "show-ref", "for-each-ref",
+                                    "check-ref-format", "rev-list", "log"))
+            if argv[5] == "remote" and len(argv) > 6:
+                self.assertEqual(argv[6], "get-url")
+            self.assertFalse(kwargs["shell"])
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            env = kwargs["env"]
+            self.assertNotIn("GIT_DIR", env)
+            self.assertNotIn("GIT_CONFIG_COUNT", env)
+            self.assertEqual(env["LC_ALL"], "C")
+            self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+            self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+            self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "")
+            self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -192,9 +472,62 @@ class ForgejoTests(unittest.TestCase):
             client = forgejo.ForgejoClient(self.url, self.path, [SLUG], use_mullvad_exclude=True)
             self.assertEqual(client.status(), {
                 "configured": True, "reachable": True, "base_url": self.url,
-                "repos": [SLUG], "version": "10.0.1", "error": None,
+                "repos": [SLUG], "version": "10.0.1", "provider": "forgejo", "error": None,
             })
         self.assertEqual(self.server.calls, [(VERSION, True)])
+
+    def test_auto_provider_for_status_and_summary(self):
+        for version, expected in (("1.23.0+Gitea", "gitea"), ("FORGEJO 9", "forgejo"),
+                                  ("1.2.3", "forgejo")):
+            with self.subTest(version=version):
+                self.server.routes[VERSION] = (200, {"version": version}, {})
+                self.assertEqual(self.client.summary(force=True)["provider"], expected)
+                self.assertEqual(self.client.status()["provider"], expected)
+        del self.server.routes[VERSION]
+        summary = self.client.summary(force=True)
+        self.assertEqual(summary["provider"], "forgejo")
+        self.assertTrue(summary["reachable"])
+        self.assertIsNone(summary["error"])
+
+    def test_explicit_provider_overrides_version_without_extra_summary_probe(self):
+        for provider, version in (("forgejo", "Gitea 1"), ("gitea", "Forgejo 9")):
+            with self.subTest(provider=provider):
+                self.server.routes[VERSION] = (200, {"version": version}, {})
+                client = forgejo.ForgejoClient(self.url, self.path, [SLUG], provider=provider)
+                self.assertEqual(client.status()["provider"], provider)
+                self.server.calls.clear()
+                self.assertEqual(client.summary()["provider"], provider)
+                self.assertNotIn((VERSION, True), self.server.calls)
+
+    def test_gitea_run_envelopes_and_commit_status(self):
+        self.server.routes[VERSION] = (200, {"version": "gitea 1.23"}, {})
+        self.server.routes[REPO + "/commits/" + SHA + "/status"] = (200, {
+            "status": "pending", "statuses": [{"context": "lint", "status": "success"}],
+        }, {})
+        run = {"id": 12, "display_title": "Test", "head_sha": SHA, "status": "queued"}
+        for envelope in ("workflow_runs", "runs", "tasks"):
+            with self.subTest(envelope=envelope):
+                self.server.routes[REPO + "/actions/runs?limit=5"] = (200, {envelope: [run]}, {})
+                repo, = self.client.summary(force=True)["repos"]
+                self.assertIsNone(repo["error"])
+                self.assertEqual(repo["ci_state"], "pending")
+                self.assertEqual(repo["checks"][0]["state"], "success")
+                self.assertEqual(repo["runs"], [
+                    {"id": 12, "title": "Test", "commit_sha": SHA, "status": "queued"},
+                ])
+
+    def test_gitea_falls_back_to_tasks_and_tolerates_missing_actions(self):
+        client = forgejo.ForgejoClient(self.url, self.path, [SLUG], provider="gitea")
+        self.assertEqual(client.repo_summary(SLUG)["runs"], [])
+        self.server.routes[REPO + "/actions/tasks?limit=5"] = (200, {
+            "tasks": [{"id": 2, "name": "Tests", "state": "running"}],
+        }, {})
+        repo, = client.summary()["repos"]
+        self.assertIsNone(repo["error"])
+        self.assertEqual(repo["runs"][0]["status"], "running")
+        self.assertEqual(self.server.calls[-2:], [
+            (REPO + "/actions/runs?limit=5", True), (REPO + "/actions/tasks?limit=5", True),
+        ])
 
     def test_missing_or_unusable_token_makes_no_requests(self):
         for mode in (0o644, None):
@@ -300,17 +633,20 @@ class ForgejoTests(unittest.TestCase):
             first["repos"][0]["checks"].clear()
             clock.return_value = 15
             self.assertTrue(self.client.summary()["repos"][0]["checks"])
-            self.assertEqual(len(self.server.calls), 5)
+            # Each uncached auto summary probes the version once per selection.
+            self.assertEqual(len(self.server.calls), 6)
             self.client.summary(force=True)
-            self.assertEqual(len(self.server.calls), 10)
+            self.assertEqual(len(self.server.calls), 12)
             clock.return_value = 30
             self.client.summary()
-            self.assertEqual(len(self.server.calls), 15)
+            self.assertEqual(len(self.server.calls), 18)
             self.path.write_text("replacement", encoding="ascii")
             self.client.summary()
-            self.assertEqual(len(self.server.calls), 20)
+            self.assertEqual(len(self.server.calls), 24)
             self.assertFalse(self.client.summary(["team/missing"])["reachable"])
-            self.assertEqual(len(self.server.calls), 21)
+            self.assertEqual(len(self.server.calls), 26)
+            self.assertEqual([auth for path, auth in self.server.calls if path == VERSION],
+                             [True, True, True, False, False])
             self.path.unlink()
             self.assertFalse(self.client.summary(["team/missing"])["configured"])
 

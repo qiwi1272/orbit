@@ -49,6 +49,17 @@ number of expected authors.
 | `lan [--refresh]` | Read cached host and venue status or request fresh data. |
 | `doctor [--network]` | Run read-only diagnostics. Opt in to Forgejo and LAN viewer reachability checks. |
 
+### Daemon settings
+
+`settings [show]` displays effective values and marks environment overrides.
+`settings set` requires controller access and updates only the supplied fields.
+Use `--forgejo-url URL`, `--forgejo-provider` (`auto`, `forgejo`, `gitea`, `git`),
+`--forgejo-repos owner/app,owner/lib` (pass `""` to clear), `--mullvad-exclude`
+or `--no-mullvad-exclude`, `--lan-viewer-url URL`, `--default-harness` (`agy`,
+`codex`, `shell`) and `--default-codex-profile NAME`. See `settings set --help`
+for the Forgejo credential file option. Supply only its absolute path on the
+daemon host. Use `settings --json` to compare saved and effective values.
+
 ### Remote profiles
 
 - `remotes [list]` lists profiles on the selected daemon.
@@ -143,13 +154,17 @@ orbit-ctl wait --group "$G" --kind handoff --distinct-sessions --after-id "$E" -
 | Command | Behavior |
 | --- | --- |
 | `worktrees --project P` | List registered checkouts and their state. |
+| `git-remotes [--project P] [--remote NAME] [--branch NAME]` | Compare HEAD to the upstream or selected tracking ref using local Git data. Show remotes, ahead/behind counts and up to ten unpushed commits. |
+| `files [list] [--project P] [--worktree NAME] [--path REL] [--hidden] [--limit N]` | List a directory under the project or a registered checkout. Default 200 entries, range 1–500. |
+| `files preview REL [--project P] [--worktree NAME] [--max-bytes N] [--max-lines N]` | Preview redacted text. Defaults are 65536 bytes and 400 lines. Limits are 262144 bytes and 2000 lines. |
 | `prune --project P [--apply]` | Preview clean orphaned checkouts. Apply only an authorized, reviewed removal. |
 | `kill SID [--signal SIGNAL]` | Signal the selected session only. Default `SIGTERM`, also accepts `SIGINT` and `SIGKILL`. |
 | `restart SID [--no-resume]` | Relaunch an exited session. Verify the new ID and directory fallback. Omit harness resume with `--no-resume`. |
 
-For worktree commands the fallback is `ORBIT_PROJECT_ID`, then a session
-lookup. Session operations can inherit `ORBIT_SESSION_ID`. Always specify
-the intended ID for changes. Never signal live Orbit services.
+For worktrees, pruning, Git remotes and files, the project fallback is
+`ORBIT_PROJECT_ID`, then a session lookup. Session operations can inherit
+`ORBIT_SESSION_ID`. Always specify the intended ID for changes. Never signal
+live Orbit services.
 
 ## Portable metadata
 

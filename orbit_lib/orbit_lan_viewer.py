@@ -1,6 +1,7 @@
 """Read-only LAN status client. Only redacted data leaves the fetch helper or enters the cache."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 import http.client
 import importlib.util
@@ -101,9 +102,12 @@ def _exclude_path(base_url: str) -> str | None:
     return shutil.which("mullvad-exclude")
 
 
-def load_config() -> dict[str, Any]:
-    base_url = validate_viewer_url(os.environ.get("ORBIT_LAN_VIEWER_URL") or DEFAULT_VIEWER_URL)
-    return {"base_url": base_url, "use_mullvad_exclude": bool(_exclude_path(base_url))}
+def load_config(settings: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    if settings is None:
+        settings = {"lan_viewer_url": os.environ.get("ORBIT_LAN_VIEWER_URL")}
+    base_url = validate_viewer_url(settings.get("lan_viewer_url") or DEFAULT_VIEWER_URL)
+    use_mullvad = settings.get("use_mullvad_exclude") is not False and bool(_exclude_path(base_url))
+    return {"base_url": base_url, "use_mullvad_exclude": use_mullvad}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

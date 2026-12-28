@@ -380,7 +380,7 @@ class WorkspaceServer:
         if probe:
             rows = await asyncio.gather(*(self._probe(profile) for profile in profiles))
         else:
-            result["version"] = "0.15.1"
+            result["version"] = "0.16.0"
             rows = orbit_lan_viewer.redact_value(list(profiles))
         for profile, row in zip(profiles, rows):
             loopback = is_loopback_url(profile["url"])

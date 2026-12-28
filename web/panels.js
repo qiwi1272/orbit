@@ -28,9 +28,10 @@ function frame(node, icon, button, title, symbol, refresh) {
   return {element, info, reload, body};
 }
 
-function list(node, title, items = [], render) {
+function list(node, title, items = [], render, total = items.length) {
   const section = node("section", "panel-list");
-  section.append(node("h4", "", title + " · " + items.length));
+  const count = total > items.length ? `${items.length} of ${total}` : items.length;
+  section.append(node("h4", "", title + " · " + count));
   if (items.length) {
     const rows = node("ul");
     for (const item of items) {
@@ -41,6 +42,12 @@ function list(node, title, items = [], render) {
     section.append(rows);
   }
   return section;
+}
+
+function commitList(node, title, commits, total) {
+  return list(node, title, commits, commit => [
+    node("code", "accent", commit.short_sha), node("span", "", commit.subject)
+  ], total);
 }
 
 function repoCard(node, repo) {
@@ -89,6 +96,7 @@ export function createForgejoPanel({request, node, icon, button}) {
     try {
       const data = await request(force ? "/api/forgejo/summary?refresh=1" : "/api/forgejo/summary");
       info.replaceChildren(node("code", "", data.base_url));
+      if (data.provider) info.append(badge(node, data.provider));
       if (!data.configured) {
         info.append(badge(node, "Not configured", "warn"));
         const setup = node("p", "panel-message", "On the Orbit host, create the token file and restrict access.");
@@ -114,6 +122,131 @@ export function createForgejoPanel({request, node, icon, button}) {
   return {element, refresh};
 }
 
+function remoteList(node, remotes) {
+  const card = node("section", "panel-card panel-remotes");
+  card.append(node("h3", "", "Configured remotes"));
+  if (!remotes.length) {
+    card.append(node("p", "", "No remotes configured."));
+    return card;
+  }
+  const rows = node("ul");
+  for (const remote of remotes) {
+    const row = node("li");
+    const name = node("div", "panel-row");
+    name.append(node("code", "", remote.name),
+      remote.is_local_or_lan ? badge(node, "Local/LAN", "ok") : badge(node, "Other"));
+    // The daemon strips credentials and URL parameters. Keep both locations inert.
+    const urls = node("dl");
+    for (const [label, url] of [["Fetch", remote.fetch_url], ["Push", remote.push_url]]) {
+      const value = node("dd");
+      value.append(node("code", "", url || "Unavailable"));
+      urls.append(node("dt", "", label), value);
+    }
+    row.append(name, urls);
+    rows.append(row);
+  }
+  card.append(rows);
+  return card;
+}
+
+function gitComparison(node, data, form) {
+  const card = node("article", "panel-card");
+  // For a selected destination, branch names the target even on a detached checkout.
+  const {current_branch: current = data.branch} = data;
+  const heading = node("div", "panel-row");
+  heading.append(node("h3", "", current || "Detached HEAD"), node("small", "", "HEAD"),
+    node("code", "accent", data.short_sha || "No commits yet"));
+  card.append(heading);
+  if (data.remotes.length) card.append(form);
+  const ref = node("div", "panel-row panel-ref");
+  ref.append(node("small", "", data.remote ? "Comparing with" : "Upstream"),
+    node("code", "", data.upstream || data.remote_ref || "None"));
+  card.append(ref);
+  if (data.upstream && data.short_sha) {
+    ref.append(badge(node, data.ahead + " ahead", data.ahead ? "ok" : "muted"),
+      badge(node, data.behind + " behind", data.behind ? "warn" : "muted"));
+    card.append(commitList(node, "Unpushed commits", data.unpushed_commits, data.ahead));
+  } else if (data.short_sha) {
+    card.append(node("p", "panel-warn", data.remote_ref
+      ? "This tracking ref is unavailable locally." : "No upstream available for comparison."));
+  }
+  return card;
+}
+
+export function createGitRemotesPanel({request, node, icon, button, project}) {
+  const {element, info, reload, body} = frame(node, icon, button, "Git remotes", "network", refresh);
+  const form = node("form", "panel-git-form");
+  const remote = node("select");
+  const branch = node("input");
+  branch.required = true;
+  branch.spellcheck = false;
+  branch.autocomplete = "off";
+  const inspect = button("Inspect", null, "primary", "search");
+  inspect.type = "submit";
+  const reset = button("Reset", () => load(""));
+  for (const [label, control] of [["Remote", remote], ["Branch", branch]]) {
+    const field = node("label", "", label);
+    field.append(control);
+    form.append(field);
+  }
+  form.append(inspect, reset);
+  let query = "";
+  form.onsubmit = event => {
+    event.preventDefault();
+    const target = branch.value.trim();
+    if (!remote.value || !target) return;
+    return load(`?remote=${encodeURIComponent(remote.value)}&branch=${encodeURIComponent(target)}`);
+  };
+
+  function populate(data) {
+    const names = data.remotes.map(item => item.name);
+    remote.replaceChildren(...names.map(name => {
+      const option = node("option", "", name);
+      option.value = name;
+      return option;
+    }));
+    // Remote names may contain slashes. Prefer the longest matching prefix.
+    const tracked = names.filter(name => data.upstream?.startsWith(name + "/"))
+      .sort((a, b) => b.length - a.length)[0];
+    remote.value = data.remote || tracked || (names.includes("origin") ? "origin" : names[0]);
+    branch.value = tracked && !data.remote ? data.upstream.slice(tracked.length + 1) : data.branch || "";
+    reset.hidden = !data.remote;
+  }
+
+  function refresh() {
+    return load(query);
+  }
+
+  async function load(params) {
+    if (!project) {
+      body.replaceChildren(node("p", "", "Select a project to view its Git remotes."));
+      return;
+    }
+    if (reload.disabled) return;
+    reload.disabled = true;
+    info.replaceChildren(node("strong", "", project.name), badge(node, "Loading…"));
+    body.replaceChildren();
+    try {
+      const data = await request(`/api/projects/${project.id}/git-remotes` + params);
+      if (!Array.isArray(data?.remotes)) throw Error("Git remotes unavailable.");
+      if (data.remotes.length) populate(data);
+      body.append(gitComparison(node, data, form), remoteList(node, data.remotes));
+      query = params;
+      info.replaceChildren(node("strong", "", project.name), badge(node, "Local refs only"));
+    } catch (error) {
+      info.replaceChildren(node("strong", "", project.name), badge(node, "Unavailable", "bad"));
+      if (params) {
+        reset.hidden = false;
+        body.append(form);
+      }
+      body.append(node("p", "error", error.message));
+    } finally {
+      reload.disabled = false;
+    }
+  }
+  return {element, refresh};
+}
+
 function preview(node, text) {
   const pre = node("pre", "", text);
   pre.tabIndex = 0;
@@ -122,9 +255,7 @@ function preview(node, text) {
 
 function inspection(node, tree) {
   const result = node("div", "panel-inspection");
-  result.append(list(node, "Commits ahead of " + tree.base_ref, tree.commits, commit => [
-    node("code", "accent", commit.short_sha), node("span", "", commit.subject)
-  ]));
+  result.append(commitList(node, "Commits ahead of " + tree.base_ref, tree.commits));
   if (tree.status_short) result.append(preview(node, tree.status_short));
   result.append(node("h4", "", "Diff stat"), preview(node, tree.diff_stat || "No changes"));
 
@@ -139,7 +270,7 @@ function inspection(node, tree) {
   return result;
 }
 
-export function createWorktreesPanel({request, node, icon, button, project, writable, onNotice}) {
+export function createWorktreesPanel({request, node, icon, button, project, writable, onNotice, onOpenFiles}) {
   const {element, info, reload, body} = frame(node, icon, button, "Worktrees", "folder", refresh);
 
   function worktreeCard(tree) {
@@ -166,7 +297,9 @@ export function createWorktreesPanel({request, node, icon, button, project, writ
     const inspect = button("Inspect", inspectTree, "", "search");
     inspect.setAttribute("aria-expanded", "false");
     const remove = button("Remove", removeTree, "stop", null, true);
-    actions.append(inspect, remove);
+    actions.append(inspect);
+    if (onOpenFiles) actions.append(button("Files", () => onOpenFiles(project, tree.name), "", "folder"));
+    actions.append(remove);
     card.append(heading, ref, actions, details);
     let clean = tree.dirty === false && !tree.changed_files && !tree.untracked_files;
     updateState();

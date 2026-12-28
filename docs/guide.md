@@ -1,4 +1,4 @@
-# Orbit 0.15.1 for Linux
+# Orbit 0.16.0 for Linux
 
 Start with [a local shell](../README.md#try-workspace) on Linux with
 Python 3.9 or later. All four [runtimes](runtimes.md) use the Python
@@ -7,7 +7,10 @@ standard library. The browser assets ship with the daemon and Workspace.
 | Goal | Where to start | What you need |
 | --- | --- | --- |
 | Run a shell or an agent in the browser | [Workspace](#workspace) | A browser and the shell or CLI you want to run |
+| Change defaults on one host | [Settings & Remotes](#daemon-settings) | Controller access to that daemon |
 | Review a worker's diff | [Worktrees](#review-a-worker-change) | Git and a repository with a commit |
+| Preview a file | [Files](#browse-files) | A project directory or registered worktree |
+| Check unpushed commits offline | [Git Remotes](#compare-git-remotes) | A Git project with a local tracking ref |
 | Check worker capacity | [Shared servers](#shared-servers) | Codex or AGY installed on the project host |
 | Check a group's activity from a terminal | [Coordination CLI](#coordination-cli) | A running Orbit daemon |
 | Work on a second machine | [Standalone Workspace](#switch-between-daemons) | A daemon on that machine and an SSH forward |
@@ -49,6 +52,28 @@ The screenshots use a fictional trail guide called Atlas. Its distance
 filter omitted trails exactly 10 km away. The three shell sessions in
 this example were created through the daemon. In the browser, use
 **+ shell** for standalone terminals and the group dialog for agent CLIs.
+
+### Daemon settings
+
+Click the host badge and choose **Settings & Remotes**. Check the selected
+host first. A controller can save changes and an observer can review them.
+
+- Under **Session defaults**, choose the **Default harness** for new projects.
+  For interactive Codex sessions, enter a **Default Codex profile** available
+  on this host. Workspace preselects it when it appears in the profile list.
+  You can change the selection before launch. Existing sessions keep running
+  with their original options.
+- Under **Forgejo** and **Network**, configure [Forgejo or Gitea and the LAN
+  viewer](#read-only-panels). After **Save**, refresh the relevant panel to
+  read the new host settings.
+- Use **Add Profile** to [save a connection to another daemon](#switch-between-daemons).
+  These connections live in `remotes.json`, separate from daemon defaults.
+
+Orbit saves non-secret values in `~/.orbit-agy/settings.json` (mode `0600`).
+**Save** sends only fields you changed. An **Env override** badge shows
+the value the daemon uses in place of the saved one. Editing the saved
+value leaves the override in effect. Run `orbit-ctl settings` to check
+both values from a terminal.
 
 ### Coordinate a group
 
@@ -107,6 +132,42 @@ there. A passing test in a worker's checkout only describes that checkout.
 After the worker exits, **Remove** deletes a clean checkout and keeps its
 branch. Use **Preview prune** to see which unused checkouts qualify for
 cleanup before removing them.
+
+### Browse files
+
+Choose **Files** beside the project name to browse its root. To read a
+worker's copy of `trails.py`, choose **Worktrees**, then **Files** on that
+worker's card. Check the scope badge before opening the file. Use the
+breadcrumbs to go back up and **Show hidden** to include dotfiles.
+
+The browser is read-only. Git markers appear when available. Text previews
+apply redaction and stop at 64 KiB or 400 lines by default. A **Truncated**
+badge means there is more to read. Binary content and sensitive filenames
+such as `.env` have no preview. Orbit never follows symlinks in the browser.
+Review text before sharing it, since redaction can miss sensitive values.
+
+For the same review from a terminal, substitute your project ID and the
+worktree name from `orbit-ctl worktrees --project 1`.
+
+```sh
+orbit-ctl files list --project 1 --worktree worker-1
+orbit-ctl files preview trails.py --project 1 --worktree worker-1
+```
+
+### Compare Git remotes
+
+Choose **Git** beside the project name. **Git Remotes** displays the
+project's current branch, redacted fetch and push URLs and a comparison
+with its upstream. Select a **Remote**, enter a **Branch** and choose
+**Inspect** to compare `HEAD` with a different tracking branch. **Reset**
+returns to the configured upstream.
+
+For example, `orbit-ctl git-remotes --project 1 --remote origin --branch main`
+shows how many commits are ahead of and behind the local copy of `origin/main`,
+plus up to ten unpushed commits. This works offline, without a Forgejo or
+Gitea account. Orbit never fetches or pushes here. The comparison is only
+as current as the local refs. A missing tracking ref means there is no
+comparison, even if both counts are zero.
 
 ### Follow the work
 
@@ -215,7 +276,7 @@ repositories, processes and official CLI sign-ins on the execution host.
    to `127.0.0.1:4781` on the desktop. Verify the SSH destination and
    compare the full `daemon_id` from `/api/health` at both ends.
 2. In the **local** desktop daemon's Workspace, click the host badge,
-   choose **Remotes** and save a profile named `dev` with URL
+   choose **Settings & Remotes** and save a profile named `dev` with URL
    `http://127.0.0.1:4781`. Profiles live on the selected daemon's host.
    On a desktop without a daemon, follow the [runtime guide](runtimes.md#use-a-desktop-as-a-multi-daemon-thin-client)
    to create the desktop profile file directly.
@@ -249,7 +310,8 @@ daemon's ID, version, role and supported features.
 For a separate read-only dashboard, run `python3 -I orbit_hub.py` on a
 monitoring host with its own remote profiles. The [Fleet Hub](fleet-hub.md)
 defaults to `http://127.0.0.1:8080/` and can also show a LAN status feed
-or local snapshots. It has no login and cannot dispatch work. Keep it
+or [local snapshots with telemetry and action queues](fleet-hub.md#publish-status-snapshots).
+It has no login and cannot dispatch work. Keep it
 on loopback and use SSH to view it from another machine.
 
 ## Portable backup and restore
@@ -285,7 +347,7 @@ with mode `0600`. Substitute your own directory prefixes.
 
 ```sh
 orbit-ctl export --out "$HOME/orbit-source.json"
-orbit-ctl import "$HOME/orbit-source.json" --mode merge --remap /home/user/Projects=/srv/projects
+orbit-ctl import "$HOME/orbit-source.json" --mode merge --remap "$HOME/Projects=/srv/projects"
 ```
 
 The import previews changes by default. Repeat the reviewed import
@@ -294,19 +356,29 @@ command with `--apply` to save the changes. See
 
 ## Read-only panels and personal LAN access
 
-The daemon can read Forgejo and LAN status while listening on loopback.
+The daemon can read Forgejo, Gitea and LAN status while listening on loopback.
 Connecting your own device directly to the daemon is a separate choice.
 
 ### Read-only panels
 
-Git worktrees use your local repository and work without Forgejo. The
-optional **Forgejo** panel shows commits, CI checks and open pull requests.
-It stays disabled until you set both the server URL and a comma-separated
-list of repository names. Store a read-only token in
-`~/.orbit-agy/forgejo.token` with mode `0600`, or point
-`ORBIT_FORGEJO_TOKEN_FILE` at another private file. Use a trusted HTTPS
-server or a local tunnel. For example, with a tunnel on port 3000, replace
-the example repository names and start a daemon from the same terminal.
+The optional **Forgejo** panel reads commits, CI checks and open pull
+requests from Forgejo or Gitea. [Local Git comparisons](#compare-git-remotes)
+work independently. To enable remote monitoring, open **Settings & Remotes**.
+
+1. Enter the server base URL under **Forgejo URL** and up to 32 `owner/repo`
+   names under **Repositories**, separated by commas or new lines. Use a
+   trusted HTTPS server or a local tunnel.
+2. Leave **Provider** on `auto` for detection. Choose `gitea` explicitly if
+   the server returns only a version number. The fallback is `forgejo`.
+   Choose `git` for local inspection only.
+3. Store a read-only token on the daemon host in `~/.orbit-agy/forgejo.token`
+   with mode `0600`. For a different private file, enter its absolute path in
+   **Token file path**. Never paste the token into the form.
+4. Choose **Save**, then open **Forgejo** or run `orbit-ctl forgejo --refresh`.
+   Check the default branch and head commit before relying on the CI results.
+
+To override saved values at launch, set the daemon's environment. For a
+tunnel on port 3000, replace the example repository names.
 
 ```sh
 export ORBIT_FORGEJO_URL=http://127.0.0.1:3000
@@ -314,21 +386,13 @@ export ORBIT_FORGEJO_REPOS=owner/app,owner/contracts
 python3 -I orbitd.py
 ```
 
-Open **Forgejo** or run `python3 -I orbit_ctl.py forgejo --refresh` from
-another host terminal. Check the default branch, head commit, CI checks
-and open pull requests. This public version only reads Forgejo data.
-Continue to use Git for remote changes. The [v1 roadmap](roadmap.md)
-describes planned controls for Git and files.
-
-Forgejo uses normal routing by default. For a private, non-loopback
-Forgejo address, set `ORBIT_MULLVAD_EXCLUDE=1` before launch only if
-you intend to use the installed `mullvad-exclude` helper to bypass the VPN.
-
-The **LAN** panel shows hosts and venues from `/status.json` under
-`ORBIT_LAN_VIEWER_URL` (default `http://127.0.0.1:8080`). Both panels
-accept loopback or private IPv4 addresses. Keep the LAN viewer on
-loopback or use a local tunnel. For a private non-loopback viewer,
-Orbit can use an installed `mullvad-exclude` helper automatically.
+`ORBIT_FORGEJO_PROVIDER` and `ORBIT_FORGEJO_TOKEN_FILE` override the
+provider and file path. The **LAN** panel reads hosts and venues from
+`/status.json` under **LAN viewer URL** (default `http://127.0.0.1:8080`,
+overridden by `ORBIT_LAN_VIEWER_URL`). Both panels accept loopback or private
+IPv4 addresses. Prefer loopback or a local tunnel. Enable **Use mullvad-exclude**
+or set `ORBIT_MULLVAD_EXCLUDE=1` only if you intend the installed helper
+to bypass the VPN for private, non-loopback requests.
 
 ### Personal LAN access
 

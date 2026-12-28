@@ -1,7 +1,7 @@
-# Orbit Daemon (`orbitd`) Interface Contract — 0.15.1
+# Orbit Daemon (`orbitd`) Interface Contract — 0.16.0
 
 This contract defines the HTTP routes, JSON fields, WebSocket framing,
-authentication headers and cookies, and `SessionBackend` methods for Orbit 0.15.1.
+authentication headers and cookies, and `SessionBackend` methods for Orbit 0.16.0.
 
 ---
 
@@ -244,7 +244,7 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. The request
   - Response `200`:
     ```json
     {
-      "version": "0.15.1",
+      "version": "0.16.0",
       "daemon_id": "0123456789abcdef0123456789abcdef",
       "bind_mode": "loopback",
       "auth_required": false,
@@ -394,11 +394,20 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. The request
   - Request: `{"kind": "board", "summary": "Search tests passed.", "session_id": null}`
   - Response `201`: `{"event": GroupEvent}`
 
-#### Forgejo & Worktrees
+#### Forgejo, Gitea & Worktrees
+
+The Forgejo routes also serve Gitea. Set `forgejo_provider` in daemon
+settings or use `ORBIT_FORGEJO_PROVIDER`. The default `auto` selects
+`gitea` for a Gitea version label and falls back to `forgejo` for an
+ambiguous or unavailable version. Choose `forgejo` or `gitea` explicitly
+to pin the API. Both responses report the resolved `provider`. The `git`
+option disables forge HTTP requests and reports `provider: "git"`.
+Offline [Git remote inspection](#offline-git-remotes) works with any provider.
+
 - **`GET /api/forgejo/status`** *(read-only; controller & observer)*
-  - Response `200`: `{"configured": bool, "reachable": bool, "base_url": str, "repos": [str], "version": str|null, "error": str|null}`
+  - Response `200`: `{"configured": bool, "reachable": bool, "base_url": str, "provider": str, "repos": [str], "version": str|null, "error": str|null}`
 - **`GET /api/forgejo/summary`** *(query: optional `refresh=0|1`; read-only)*
-  - Response `200`: `{"configured": bool, "reachable": bool, "base_url": str, "fetched_at": int, "repos": [RepoSummary], "error": str|null}`
+  - Response `200`: `{"configured": bool, "reachable": bool, "base_url": str, "provider": str, "fetched_at": int, "repos": [RepoSummary], "error": str|null}`
 - **`GET /api/projects/<id>/worktrees`** *(read-only)*
   - Response `200`: `{"project_id": int, "worktrees": [WorktreeSummary]}`
 - **`GET /api/projects/<id>/worktrees/<name>/diff`** *(read-only)*
@@ -514,8 +523,9 @@ If the connection role is `"observer"`, incoming binary input frames and `resize
 
 ## 7. `orbit-ctl` CLI Contract
 
-`orbit_ctl.py` supports `python3 -I` and exposes selected REST operations for
-`agy`, `codex` and `shell` groups. To run a structured batch, use **Batch** in
+Orbit 0.16.0 offers 31 top-level `orbit-ctl` CLI verbs. `orbit_ctl.py` supports
+`python3 -I` and exposes selected REST operations for `agy`, `codex` and
+`shell` groups. To run a structured batch, use **Batch** in
 Workspace or `POST /api/groups/<id>/batch`. There is no standalone
 `orbit-ctl batch` command.
 
@@ -534,6 +544,10 @@ See the [CLI reference](../skills/orbit/references/cli-reference.md) for the ful
 - `status [--group ID] [--project ID]` → `GET /api/groups/<id>` or `GET /api/sessions`
 - `summary --session ID [--lines N]` / `summary --group ID` → fetches session runtime/events (`GET /api/sessions/<id>` / `GET /api/groups/<id>/events`)
 - `board [--group ID] [--post TEXT] [--kind board|handoff|summary|info] [--after-id ID]` → `GET` / `POST /api/groups/<id>/events`
+- `settings [show]` and `settings set [options]` → `GET /api/settings` and `PATCH /api/settings`
+- `git-remotes --project ID [--remote NAME] [--branch NAME]` → `GET /api/projects/<id>/git-remotes`
+- `files list --project ID [--path REL] [--worktree NAME]` → `GET /api/projects/<id>/files`
+- `files preview REL --project ID [--worktree NAME]` → `GET /api/projects/<id>/file-preview`
 
 All subcommands support `--json` for machine-readable stdout.
 
@@ -557,3 +571,119 @@ All subcommands support `--json` for machine-readable stdout.
 - `POST /api/shared-servers/start` — controller-only start for `codex` or `agy` shared server.
 - `GET /api/fleet` — read-only multi-daemon health aggregator and LAN status summary (`?refresh=0|1`).
 - `POST /api/sessions` — accepts optional validated `"profile"` for Codex PTY `-p <profile>`.
+
+---
+
+## 10. Settings, Git Remotes & Scoped File Browsing
+
+The `settings`, `git_remotes` and `files` features in `GET /api/capabilities`
+identify these routes. Controllers and observers can use all four reads.
+Only controllers can save settings. Unknown projects return `404`.
+
+### Daemon settings
+
+**`GET /api/settings`** takes no query parameters. **`PATCH /api/settings`**
+accepts a flat JSON object of changed fields, for example
+`{"default_harness":"codex","forgejo_provider":"gitea"}`. The usual 1 MiB
+request limit applies. Both methods return `200` with the same shape.
+
+```text
+{"schema": 1, "settings": Settings, "effective": Settings, "overrides": [str], "path": str}
+```
+
+`settings` contains saved values with defaults filled in. `effective` applies
+the daemon's environment on top. `overrides` lists the overridden field names
+in sorted order. `path` identifies the daemon's `~/.orbit-agy/settings.json`.
+Reading a missing file returns defaults without creating it.
+
+| Settings field | Default and validation | Environment override |
+| --- | --- | --- |
+| `forgejo_url` | Empty string or a local HTTP(S) base URL | `ORBIT_FORGEJO_URL` |
+| `forgejo_repos` | `[]`, up to 32 `owner/repo` strings, duplicates removed | `ORBIT_FORGEJO_REPOS` (comma-separated) |
+| `forgejo_provider` | `auto`, `forgejo`, `gitea` or offline `git` | `ORBIT_FORGEJO_PROVIDER` |
+| `forgejo_token_path` | Empty string or an absolute file path of at most 1024 printable characters without `..` | `ORBIT_FORGEJO_TOKEN_FILE` |
+| `use_mullvad_exclude` | Boolean, default `false` | `ORBIT_MULLVAD_EXCLUDE` |
+| `lan_viewer_url` | Empty string or a local HTTP(S) base URL | `ORBIT_LAN_VIEWER_URL` |
+| `default_harness` | `shell` by default, also `agy` or `codex` | — |
+| `default_codex_profile` | Empty string or a name matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` | — |
+
+Base URLs accept loopback or private IPv4 hosts and exclude credentials,
+queries and fragments. Only the path to the private read-only token file
+belongs in settings. Unknown keys, credential material, invalid types and
+out-of-range values return `400`. A valid patch merges into the saved
+settings and atomically replaces the `0600` file in its `0700` directory.
+Omitted fields retain their saved values. Environment overrides stay in
+effect without being copied into the file. Workspace sends only changed
+fields and skips the request when nothing changed.
+
+### Offline Git remotes
+
+**`GET /api/projects/<id>/git-remotes`** accepts optional `?remote=NAME&branch=NAME`.
+The project root must be the top-level Git working directory. The route
+reads local configuration and refs only, with no fetch, push or forge API
+call. The comparison uses the local tracking ref, which can be stale.
+`provider` belongs to the forge responses. This route takes only `remote`
+and `branch` as selectors.
+
+A request without selectors compares `HEAD` with the configured upstream
+and returns `200` with these fields.
+
+```text
+{
+  "project_id": int, "root": str, "branch": str|null,
+  "head_sha": str|null, "short_sha": str|null, "upstream": str|null,
+  "ahead": int, "behind": int,
+  "remotes": [{"name": str, "fetch_url": str, "push_url": str, "is_local_or_lan": bool}],
+  "unpushed_commits": [{"sha": str, "short_sha": str, "subject": str}]
+}
+```
+
+URLs are sanitized. `unpushed_commits` contains at most 10 commits, with
+eight-character short SHAs. `ahead` and `behind` count the full difference.
+If there is no local upstream ref, `upstream` is `null`, both counts are
+zero and the preview is empty.
+
+With either selector, `branch` names the destination. The response adds
+`current_branch`, `remote`, `remote_ref` and `remote_sha` (each `str|null`).
+An omitted remote defaults to the tracked remote, then `origin`, then the
+first configured remote. An omitted branch defaults to the branch tracked
+on that remote or the current branch. An unknown remote or invalid branch
+returns `400`. A valid destination with no local tracking ref returns
+`remote_sha: null`.
+
+### Scoped file browsing
+
+The two read-only routes below default to the project root (`worktree: null`).
+An optional `worktree=NAME` selects a registered Orbit checkout in that
+project. Paths are relative to the selected root. Absolute paths, `..`,
+`.git` components, backslashes and symlink traversal are rejected. Invalid
+limits or path syntax return `400`.
+
+**`GET /api/projects/<id>/files`** accepts `?path=REL&worktree=NAME&include_hidden=0|1&limit=N`.
+The default `path` is the empty string for the root. Hidden entries are
+omitted unless `include_hidden=1`. `limit` accepts `1..500` and defaults to
+`200`. The `200` response lists directories first and sets `truncated` when
+more entries exist. `kind` is `dir`, `file` or `symlink`. `git_status` is a
+best-effort Git marker or `null`.
+
+```text
+{
+  "project_id": int, "worktree": str|null, "root": str, "path": str,
+  "entries": [{"name": str, "path": str, "kind": str, "size": int,
+               "mtime": number, "git_status": str|null}],
+  "truncated": bool
+}
+```
+
+**`GET /api/projects/<id>/file-preview`** accepts `?path=REL&worktree=NAME&max_bytes=N&max_lines=N`.
+`path` is required and must name a regular file. `max_bytes` accepts
+`1..262144` (default `65536`) and `max_lines` accepts `1..2000` (default
+`400`). Sensitive filenames such as `.env` and `*.key` return `403`.
+The `200` response includes the original size in bytes and the line count
+of the redacted preview. A NUL byte in the sampled data sets `binary` to
+`true`, `content` to `null` and `lines` to `0`.
+
+```text
+{"project_id": int, "worktree": str|null, "path": str, "size": int,
+ "binary": bool, "truncated": bool, "lines": int, "content": str|null}
+```

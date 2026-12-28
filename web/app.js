@@ -1,5 +1,5 @@
 // Orbit v0.14 · same-origin daemon client
-import {createForgejoPanel, createWorktreesPanel} from "/static/panels.js";
+import {createForgejoPanel, createWorktreesPanel, createGitRemotesPanel} from "/static/panels.js";
 import {createBoardFilter, createPromptHistory, createLanStatusPanel} from "/static/board_tools.js";
 import {createActivityPulse, createShortcutManager, createSnapshotDialog} from "/static/deck_ux.js";
 import {createHealthBar, createBatchModal, createDoctorModal, createWorktreePruneBar} from "/static/workspace_ops.js";
@@ -7,6 +7,8 @@ import {createSearchModal, createLogExportDialog, createTimelineView} from "/sta
 import {createPortableModal, createRemotesPanel} from "/static/portable_ui.js";
 import {createSharedServerPanel, createFleetPanel, createCodexProfileSelect} from "/static/fleet_ui.js";
 import {createHostSwitcher, formatHostBadge} from "/static/host_switcher.js";
+import {createSettingsPanel} from "/static/settings_ui.js";
+import {createFilesPanel} from "/static/files_ui.js";
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const template = id => $(id).content.firstElementChild.cloneNode(true);
@@ -20,8 +22,9 @@ const modal = $("#modal"), pair = $("#pair"), finder = $("#finder");
 const stage = $("#stage"), context = $("#context");
 const streams = new Map();
 let projects = [], sessions = [], groups = [], accounts = [], codexProfiles = [];
+let effectiveSettings = {};
 let project, session, group, view = "one", board;
-let health, me, generation = 0, refreshing = false, socketReadOnly = false;
+let health, me, generation = 0, refreshingGeneration = null, socketReadOnly = false;
 let layoutKey, catalogKey, activeDeck = null, activeGridProject = null, showArchived = false;
 const activityPulse = createActivityPulse();
 const hostSwitcher = createHostSwitcher({
@@ -31,6 +34,7 @@ const hostSwitcher = createHostSwitcher({
     socketReadOnly = false;
     me = project = session = group = board = layoutKey = catalogKey = null;
     projects = sessions = groups = accounts = codexProfiles = [];
+    effectiveSettings = {};
     closeStreams();
     modal.close();
     finder.close();
@@ -97,6 +101,7 @@ function lock() {
   showArchived = false;
   me = project = session = group = board = layoutKey = catalogKey = null;
   projects = sessions = groups = accounts = codexProfiles = [];
+  effectiveSettings = {};
   closeStreams();
   modal.close();
   finder.close();
@@ -168,15 +173,19 @@ $("form", pair).onsubmit = async event => {
 };
 
 async function refresh() {
-  if (refreshing || pair.open) return;
-  refreshing = true;
   const epoch = generation;
+  if (refreshingGeneration === epoch || pair.open) return;
+  refreshingGeneration = epoch;
   try {
     health = await request("/api/health");
     const identity = await request("/api/auth/me");
     if (!identity.authenticated) return lock();
     // A catalog poll must never undo a read-only socket's permission downgrade.
     if (socketReadOnly) identity.role = "observer";
+    if (!me || $("#connection").className === "error") {
+      loadEffectiveSettings();
+      loadCodexProfiles();
+    }
     const roleChanged = me?.role !== identity.role;
     me = identity;
     if (roleChanged) applyRole(me.role);
@@ -210,7 +219,7 @@ async function refresh() {
     $("#connection").textContent = "Disconnected · Retrying";
     if (!catalogKey) stage.replaceChildren(node("div", "empty", "Waiting for orbitd… " + error.message));
   } finally {
-    refreshing = false;
+    if (refreshingGeneration === epoch) refreshingGeneration = null;
   }
 }
 $("#refresh-button").onclick = refresh;
@@ -242,20 +251,42 @@ function renderAccount() {
   $("#account").title = [title, ...rows.map(row => row[0] + " · " + remaining(row))].filter(Boolean).join("\n") || "Accounts and quota";
 }
 
+// Forgejo, Git remotes and LAN share the same modal. A save can finish after it changes.
+let activeServicePanel = null;
 function show(title, ...children) {
+  activeServicePanel = null;
   modal.classList.remove("wide");
   $("#modal-title").textContent = title;
   $("#content").replaceChildren(...children);
   modal.showModal();
 }
 function showPanel(title, element) {
+  activeServicePanel = null;
   modal.classList.add("wide");
   $("#modal-title").textContent = title;
   $("#content").replaceChildren(element);
   modal.showModal();
 }
+function showServicePanel(title, panel) {
+  showPanel(title, panel.element);
+  activeServicePanel = {panel, ready: panel.refresh()};
+}
+function openFiles(p, worktree = "") {
+  if (!p) return;
+  const panel = createFilesPanel({request, node, icon, button, project: p, initialWorktree: worktree});
+  showPanel("Files · " + p.name, panel.element);
+  panel.refresh();
+}
+function openGitRemotes(p) {
+  if (!p) return;
+  const panel = createGitRemotesPanel({request, node, icon, button, project: p});
+  showServicePanel("Git Remotes · " + p.name, panel);
+}
 function openWorktrees(p) {
-  const panel = createWorktreesPanel({request, node, icon, button, project: p, writable, onNotice: notice});
+  const panel = createWorktreesPanel({
+    request, node, icon, button, project: p, writable, onNotice: notice,
+    onOpenFiles: (proj, wtName) => openFiles(proj, wtName),
+  });
   const pruneBar = createWorktreePruneBar({
     request, node, icon, button, projectId: p.id, writable, onPruned: () => panel.refresh(),
   });
@@ -292,13 +323,11 @@ function openSnapshot(g) {
 $("#modal button").onclick = () => modal.close();
 $("#lan-status").onclick = () => {
   const panel = createLanStatusPanel({request, node, icon, button});
-  showPanel("LAN Status", panel.element);
-  panel.refresh();
+  showServicePanel("LAN Status", panel);
 };
 $("#forgejo").onclick = () => {
   const panel = createForgejoPanel({request, node, icon, button});
-  showPanel("Forgejo CI & PRs", panel.element);
-  panel.refresh();
+  showServicePanel("Forgejo CI & PRs", panel);
 };
 $("#doctor").onclick = () => {
   const panel = createDoctorModal({request, node, icon, button});
@@ -345,6 +374,16 @@ $("#portable").onclick = () => {
   });
   showPanel("Backup & Restore", panel.element);
 };
+async function loadEffectiveSettings() {
+  const previous = effectiveSettings;
+  try {
+    const result = await request("/api/settings");
+    // A late initial read must not undo a save or a host switch.
+    if (effectiveSettings === previous) effectiveSettings = result?.effective ?? previous;
+  } catch {
+    // Older daemons do not expose settings.
+  }
+}
 async function loadCodexProfiles() {
   try {
     const summary = await request("/api/shared-servers");
@@ -365,10 +404,25 @@ $("#fleet").onclick = () => {
 };
 $("#host").onclick = () => {
   const info = node("p", "", `${location.host} · ${health.bind_mode} · ${me.role}`);
-  const remotes = button("Remotes", () => {
-    const panel = createRemotesPanel({request, node, icon, button, writable});
-    showPanel("Remote Daemons", panel.element);
-    panel.refresh();
+  const settingsBtn = button("Settings & Remotes", () => {
+    const settingsPanel = createSettingsPanel({
+      request, node, icon, button, writable,
+      onSaved: async result => {
+        effectiveSettings = result?.effective ?? effectiveSettings;
+        loadCodexProfiles();
+        const active = activeServicePanel;
+        if (!active || !modal.open) return;
+        // These panels ignore refresh requests while their initial read is pending.
+        await active.ready;
+        if (modal.open && active === activeServicePanel) active.panel?.refresh?.();
+      },
+    });
+    const remotesPanel = createRemotesPanel({request, node, icon, button, writable});
+    const stack = node("div", "fleet-modal-stack");
+    stack.append(settingsPanel.element, remotesPanel.element);
+    showPanel("Settings & Remotes", stack);
+    settingsPanel.refresh();
+    remotesPanel.refresh();
   }, "", "network");
   const logout = button("Sign out", async () => {
     try {
@@ -378,7 +432,7 @@ $("#host").onclick = () => {
       info.textContent = error.message;
     }
   });
-  show("Orbit " + health.version, info, remotes, ...(health.auth_required || !me.loopback ? [logout] : []));
+  show("Orbit " + health.version, info, settingsBtn, ...(health.auth_required || !me.loopback ? [logout] : []));
 };
 
 // Project, chat and group creation
@@ -435,7 +489,7 @@ function remember(list, row) {
 
 function newProject() {
   const name = input("Project name"), path = input("/absolute/path/on/host", 1024);
-  const harness = chooseHarness("agy", harnesses);
+  const harness = chooseHarness(effectiveSettings.default_harness, harnesses);
   actionDialog("New project", [field("Name", name), field("Root directory", path), field("Default harness", harness)],
     "Create project", async () => {
       const result = await request("/api/projects", {name: name.value.trim(), root_path: path.value.trim(),
@@ -467,7 +521,9 @@ function chooseCodexProfile(harnessSelect) {
   const select = createCodexProfileSelect({node, profiles: codexProfiles});
   const sync = () => {
     select.disabled = harnessSelect.value !== "codex";
+    const profile = effectiveSettings.default_codex_profile;
     if (select.disabled) select.value = "";
+    else if (profile && [...select.options].some(option => option.value === profile)) select.value = profile;
   };
   harnessSelect.addEventListener("change", sync);
   sync();
@@ -912,6 +968,8 @@ function render() {
     context.append(path);
     const actions = node("div", "context-actions");
     actions.append(
+      button("Files", () => openFiles(project), "", "folder"),
+      button("Git", () => openGitRemotes(project), "", "network"),
       button("Worktrees", () => openWorktrees(project), "", "folder"),
       button("Manage", () => manageProject(project), "", "board")
     );

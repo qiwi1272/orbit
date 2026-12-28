@@ -56,6 +56,28 @@ class ViewerConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 viewer.load_config()
 
+    def test_settings_url_and_exclude_preference(self):
+        url = "https://192.168.1.20/viewer"
+        settings = {"lan_viewer_url": url + "/"}
+        with patch.dict(os.environ, {"ORBIT_LAN_VIEWER_URL": "http://example.org"}), \
+                patch.object(viewer.shutil, "which", return_value="/bin/mullvad-exclude") as which:
+            self.assertEqual(viewer.load_config(settings={}), {
+                "base_url": viewer.DEFAULT_VIEWER_URL, "use_mullvad_exclude": False,
+            })
+            self.assertEqual(viewer.load_config(settings={**settings, "use_mullvad_exclude": False}), {
+                "base_url": url, "use_mullvad_exclude": False,
+            })
+            which.assert_not_called()
+            for preference in ({}, {"use_mullvad_exclude": True}, {"use_mullvad_exclude": 0}):
+                with self.subTest(preference=preference):
+                    config = viewer.load_config(settings={**settings, **preference})
+                    self.assertEqual(config, {"base_url": url, "use_mullvad_exclude": True})
+            which.return_value = None
+            config = viewer.load_config(settings={**settings, "use_mullvad_exclude": True})
+            self.assertFalse(config["use_mullvad_exclude"])
+        with self.assertRaises(ValueError):
+            viewer.load_config(settings={"lan_viewer_url": "http://example.org"})
+
     def test_recursive_redaction_preserves_safe_data_and_input(self):
         keys = ("accessToken", "client_SECRET", "password", "PRIVATE_KEY", "Authorization",
                 "Set-Cookie", "mNemonic", "wallet_seed_phrase")

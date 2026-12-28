@@ -83,7 +83,7 @@ class DirectoryTests(unittest.TestCase):
                                     [(10, "accounts"), (20, "chat_groups"), (30, "sessions")])
         bundle = self.bundle
         self.assertEqual(bundle["schema"], 1)
-        self.assertEqual(bundle["orbit_version"], "0.15.1")
+        self.assertEqual(bundle["orbit_version"], "0.16.0")
         self.assertIs(type(bundle["exported_at"]), int)
         self.assertEqual(bundle["sessions"][0]["state"], "exited")
         self.assertNotIn("pid", bundle["sessions"][0])

@@ -66,10 +66,13 @@ SEARCH = re.compile(r"/api/search")
 EXPORT = re.compile(r"/api/export")
 IMPORT = re.compile(r"/api/import")
 REMOTES = re.compile(r"/api/remotes(?:/([^/]+))?")
+SETTINGS = re.compile(r"/api/settings")
 CAPABILITIES = re.compile(r"/api/capabilities")
 SHARED_SERVERS = re.compile(r"/api/shared-servers(?:/(start))?")
 FLEET = re.compile(r"/api/fleet")
 WORKTREE = re.compile(r"/api/projects/([0-9]+)/worktrees(?:/([^/]+)(?:/(diff))?)?")
+PROJECT_GIT = re.compile(r"/api/projects/([0-9]+)/git-remotes")
+PROJECT_FILES = re.compile(r"/api/projects/([0-9]+)/(files|file-preview)")
 WEBSOCKET = re.compile(r"/ws/sessions/([0-9]+)")
 SIGNALS = {"SIGTERM": signal.SIGTERM, "SIGINT": signal.SIGINT, "SIGKILL": signal.SIGKILL}
 MAX_TAIL_BYTES = 65536
@@ -290,7 +293,7 @@ class OrbitDaemon:
                  backend=None, exec_backend=None, groups=None, forgejo=None, worktrees=None,
                  lan_viewer=None, recovery=None, batch=None, doctor=None,
                  search=None, dispatch=None, portable=None, remotes=None,
-                 shared=None, hub=None):
+                 shared=None, hub=None, settings=None, files=None):
         self.host = host if host is not None else ("0.0.0.0" if lan else "127.0.0.1")
         if not self.host or not 0 <= port <= 65535:
             raise ValueError("Expected a host and a port between 0 and 65535.")
@@ -304,8 +307,10 @@ class OrbitDaemon:
         self.backends = {"pty": backend, "structured": exec_backend or backend}
         self.groups = groups
         self._forgejo = forgejo
+        self._injected_forgejo = forgejo is not None
         self._worktrees = worktrees
         self._lan_viewer = lan_viewer
+        self._injected_lan_viewer = lan_viewer is not None
         self._recovery = recovery
         self._batch = batch
         self._doctor = doctor
@@ -315,6 +320,8 @@ class OrbitDaemon:
         self._remotes = remotes
         self._shared = shared
         self._hub = hub
+        self._settings = settings
+        self._files = files
         self.daemon_id = None
         self.server = None
         self._local_server = None
@@ -330,6 +337,14 @@ class OrbitDaemon:
     def _atomic_pty_writer(self, backend):
         write_all = getattr(backend, "write_all", None)
         return write_all if inspect.iscoroutinefunction(write_all) else None
+
+    def _effective_settings(self) -> dict[str, Any]:
+        try:
+            resolved = self._settings_service().resolve_effective_settings()
+            eff = resolved.get("effective") if isinstance(resolved, dict) else None
+            return eff if isinstance(eff, dict) else {}
+        except (auth.HTTPError, OSError, PermissionError, ValueError):
+            return {}
 
     async def start(self):
         if self.server is not None:
@@ -464,7 +479,7 @@ class OrbitDaemon:
         if method == "GET" and not path.startswith(("/api/", "/ws/")):
             return await asyncio.to_thread(static_file, self.web_root, path)
         if method == "GET" and path == "/api/health":
-            return Response(200, {"version": "0.15.1", "daemon_id": self.daemon_id,
+            return Response(200, {"version": "0.16.0", "daemon_id": self.daemon_id,
                                   "bind_mode": "lan" if self.lan else "loopback",
                                   "auth_required": self.auth.required, "harnesses": self.harnesses,
                                   "active_sessions": len(self._watchers),
@@ -485,10 +500,13 @@ class OrbitDaemon:
         export_match = EXPORT.fullmatch(path)
         import_match = IMPORT.fullmatch(path)
         remotes_match = REMOTES.fullmatch(path)
+        settings_match = SETTINGS.fullmatch(path)
         capabilities_match = CAPABILITIES.fullmatch(path)
         shared_match = SHARED_SERVERS.fullmatch(path)
         fleet_match = FLEET.fullmatch(path)
         worktree_match = WORKTREE.fullmatch(path)
+        project_git_match = PROJECT_GIT.fullmatch(path)
+        project_files_match = PROJECT_FILES.fullmatch(path)
         mutation = method != "GET"
         if mutation or upgrade:
             self.auth.check_origin(headers)
@@ -506,6 +524,7 @@ class OrbitDaemon:
                   or (export_match and method == "GET")
                   or (import_match and method == "POST")
                   or (remotes_match and method in ("GET", "POST", "DELETE"))
+                  or (settings_match and method in ("GET", "PATCH"))
                   or (capabilities_match and method == "GET")
                   or (shared_match and ((shared_match[1] is None and method == "GET")
                                         or (shared_match[1] == "start" and method == "POST")))
@@ -513,6 +532,8 @@ class OrbitDaemon:
                   or (worktree_match and method in ("GET", "DELETE"))
                   or (worktree_match and method == "POST"
                       and worktree_match[2] == "prune" and worktree_match[3] is None)
+                  or (project_git_match and method == "GET")
+                  or (project_files_match and method == "GET")
                   or path in ("/api/auth/me", "/api/accounts"))
         # Both roles can discard their own credential, including open streams.
         if method == "POST" and path == "/api/auth/logout":
@@ -641,7 +662,7 @@ class OrbitDaemon:
             except (auth.HTTPError, OSError, ValueError, RuntimeError):
                 shared_summary = None
             return Response(200, self._hub_service().build_capabilities(
-                daemon_id=self.daemon_id, version="0.15.1",
+                daemon_id=self.daemon_id, version="0.16.0",
                 bind_mode="lan" if self.lan else "loopback",
                 auth_required=self.auth.required, role=identity.role,
                 harnesses=self.harnesses, active_sessions=len(self._watchers),
@@ -676,7 +697,7 @@ class OrbitDaemon:
                 raise ValueError("refresh must be 0 or 1.")
             local_health = {
                 "daemon_id": self.daemon_id,
-                "version": "0.15.1",
+                "version": "0.16.0",
                 "bind_mode": "lan" if self.lan else "loopback",
                 "auth_required": self.auth.required,
                 "harnesses": self.harnesses,
@@ -699,6 +720,23 @@ class OrbitDaemon:
                 self._hub_service().aggregate_fleet, profiles,
                 local_health=local_health, lan_viewer_url=lan_url, lan_fetcher=lan_fetcher,
             ))
+        if settings_match:
+            settings_svc = self._settings_service()
+            if method == "GET":
+                fields(query, "")
+                return Response(200, await asyncio.to_thread(settings_svc.resolve_effective_settings))
+            if method == "PATCH":
+                async with self._mutation_lock:
+                    if identity.token:
+                        self.auth.authenticate(peer, headers)
+                    patch = request.json()
+                    await asyncio.to_thread(settings_svc.update_settings, patch)
+                    if not self._injected_forgejo:
+                        self._forgejo = None
+                    if not self._injected_lan_viewer:
+                        self._lan_viewer = None
+                    return Response(200, await asyncio.to_thread(settings_svc.resolve_effective_settings))
+            raise LookupError("Unknown settings route.")
         if worktree_match:
             pid = int(worktree_match[1])
             name, sub = worktree_match[2], worktree_match[3]
@@ -708,6 +746,10 @@ class OrbitDaemon:
                 if identity.token:
                     self.auth.authenticate(peer, headers)
                 return await self._project_worktrees(method, pid, name, sub, query, request.json() if method == "POST" else {})
+        if project_git_match and method == "GET":
+            return await self._project_git_remotes(int(project_git_match[1]), query)
+        if project_files_match and method == "GET":
+            return await self._project_files(int(project_files_match[1]), project_files_match[2], query)
         if not resource:
             raise LookupError("Unknown route.")
         kind, item, action = resource.groups()
@@ -737,7 +779,12 @@ class OrbitDaemon:
                 return Response(200, {"projects": projects})
             if method == "POST":
                 fields(data, allowed, "name root_path")
-                return Response(201, {"project": store.create_project(self.db, **data)})
+                create_data = dict(data)
+                if "default_harness" not in create_data:
+                    saved_harness = self._effective_settings().get("default_harness")
+                    if saved_harness in harnesses.HARNESSES:
+                        create_data["default_harness"] = saved_harness
+                return Response(201, {"project": store.create_project(self.db, **create_data)})
         elif method == "GET":
             project = store.get_project(self.db, pid)
             if not project:
@@ -820,7 +867,12 @@ class OrbitDaemon:
         mode = data.get("mode", "pty")
         cwd = project["root_path"] if data.get("cwd") is None else data["cwd"]
         harnesses.validate_cwd(cwd, must_exist=True)
-        argv = command(harness, mode, cwd, data)
+        spawn_opts = dict(data)
+        if harness == "codex" and "profile" not in spawn_opts:
+            saved_profile = self._effective_settings().get("default_codex_profile")
+            if isinstance(saved_profile, str) and saved_profile:
+                spawn_opts["profile"] = saved_profile
+        argv = command(harness, mode, cwd, spawn_opts)
         initial = data.get("prompt") if mode == "pty" else None
         if initial is not None:
             harnesses.validate_prompt(initial)
@@ -853,7 +905,7 @@ class OrbitDaemon:
                 session = store.update_session(
                     self.db, sid, cwd=created_worktree, worktree_path=created_worktree
                 )
-                argv = command(harness, mode, created_worktree, data)
+                argv = command(harness, mode, created_worktree, spawn_opts)
             env = self._environment({**session, "group_id": data.get("group_id")})
             runtime = await backend.spawn(sid, argv, cwd=session["cwd"],
                                           env=env, cols=cols, rows=rows)
@@ -1152,7 +1204,7 @@ class OrbitDaemon:
                 mod = sibling("orbit_forgejo")
             except FileNotFoundError:
                 raise auth.HTTPError(409, "conflict", "Forgejo service unavailable.") from None
-            self._forgejo = mod.ForgejoClient(**mod.load_config())
+            self._forgejo = mod.ForgejoClient(**mod.load_config(settings=self._effective_settings()))
         return self._forgejo
 
     def _worktree_service(self):
@@ -1227,7 +1279,7 @@ class OrbitDaemon:
                 mod = sibling("orbit_lan_viewer")
             except FileNotFoundError:
                 raise auth.HTTPError(409, "conflict", "LAN viewer service unavailable.") from None
-            self._lan_viewer = mod.LanViewerClient(**mod.load_config())
+            self._lan_viewer = mod.LanViewerClient(**mod.load_config(settings=self._effective_settings()))
         return self._lan_viewer
 
     def _recovery_service(self):
@@ -1301,6 +1353,75 @@ class OrbitDaemon:
             except FileNotFoundError:
                 raise auth.HTTPError(409, "conflict", "Hub service unavailable.") from None
         return self._hub
+
+    def _settings_service(self):
+        if self._settings is None:
+            try:
+                self._settings = sibling("orbit_settings")
+            except FileNotFoundError:
+                raise auth.HTTPError(409, "conflict", "Settings service unavailable.") from None
+        return self._settings
+
+    def _files_service(self):
+        if self._files is None:
+            try:
+                self._files = sibling("orbit_files")
+            except FileNotFoundError:
+                raise auth.HTTPError(409, "conflict", "File browser service unavailable.") from None
+        return self._files
+
+    async def _project_git_remotes(self, pid: int, query: dict[str, str]):
+        project = store.get_project(self.db, pid)
+        if not project:
+            raise LookupError("Project not found.")
+        params = fields(query, "remote branch")
+        mod = sibling("orbit_forgejo")
+        remote = params.get("remote") or None
+        branch = params.get("branch") or None
+        if remote or branch:
+            summary = await asyncio.to_thread(
+                mod.select_git_remote_summary, project["root_path"], remote=remote, branch=branch
+            )
+        else:
+            summary = await asyncio.to_thread(mod.inspect_git_remotes, project["root_path"])
+        return Response(200, {"project_id": pid, **summary})
+
+    async def _project_files(self, pid: int, action: str, query: dict[str, str]):
+        project = store.get_project(self.db, pid)
+        if not project:
+            raise LookupError("Project not found.")
+        svc = self._files_service()
+        if action == "files":
+            params = fields(query, "path worktree include_hidden limit")
+            include_hidden = params.get("include_hidden", "0")
+            if include_hidden not in ("0", "1"):
+                raise ValueError("include_hidden must be 0 or 1.")
+            limit_raw = params.get("limit", str(svc.DEFAULT_MAX_ENTRIES))
+            if not re.fullmatch(r"[0-9]{1,4}", limit_raw) or not 1 <= int(limit_raw) <= 500:
+                raise ValueError("limit must be an integer between 1 and 500.")
+            worktree = params.get("worktree") or None
+            scoped = await asyncio.to_thread(svc.resolve_scoped_root, project["root_path"], worktree=worktree)
+            listing = await asyncio.to_thread(
+                svc.list_directory, scoped, params.get("path", ""),
+                include_hidden=(include_hidden == "1"), limit=int(limit_raw),
+            )
+            return Response(200, {"project_id": pid, "worktree": worktree, **listing})
+        if action == "file-preview":
+            params = fields(query, "path worktree max_bytes max_lines", "path")
+            max_bytes_raw = params.get("max_bytes", str(svc.DEFAULT_MAX_PREVIEW_BYTES))
+            max_lines_raw = params.get("max_lines", str(svc.DEFAULT_MAX_PREVIEW_LINES))
+            if not re.fullmatch(r"[0-9]{1,6}", max_bytes_raw) or not 1 <= int(max_bytes_raw) <= 262144:
+                raise ValueError("max_bytes must be an integer between 1 and 262144.")
+            if not re.fullmatch(r"[0-9]{1,4}", max_lines_raw) or not 1 <= int(max_lines_raw) <= 2000:
+                raise ValueError("max_lines must be an integer between 1 and 2000.")
+            worktree = params.get("worktree") or None
+            scoped = await asyncio.to_thread(svc.resolve_scoped_root, project["root_path"], worktree=worktree)
+            preview = await asyncio.to_thread(
+                svc.read_file_preview, scoped, params["path"],
+                max_bytes=int(max_bytes_raw), max_lines=int(max_lines_raw), redact=True,
+            )
+            return Response(200, {"project_id": pid, "worktree": worktree, **preview})
+        raise LookupError("Unknown file browser route.")
 
     def _active_session_ids(self) -> list[int]:
         active = []

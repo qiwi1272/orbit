@@ -1,8 +1,9 @@
 # Use Orbit on dev from a desktop or Ubuntu laptop
 
-Keep the repositories, PTYs, CLI sign-ins and Git worktrees on `dev`
-(`192.168.1.20`). Open its workspace through SSH. You can also keep a separate
-Orbit workspace running on the client.
+Keep the repositories, PTYs, CLI sign-ins and Git worktrees on `dev`.
+The examples use `dev` as an SSH alias for the development host. Open its
+workspace through SSH. You can also keep a separate Orbit workspace running
+on the client.
 
 | From the client | Workspace | Where commands run |
 | --- | --- | --- |
@@ -17,9 +18,9 @@ for paired daemons on the same hostname because cookies are shared across ports.
 
 ## 1. Check dev and start Orbit if needed
 
-Sign in with SSH as your normal user. Replace `user@192.168.1.20` with your
-login and dev address and verify the SSH host key. In the Orbit checkout
-on dev, check for an existing daemon before starting one.
+Sign in with SSH as your normal user. Substitute your own SSH alias and
+verify the host key. In the Orbit checkout on dev, check for an existing
+daemon before starting one.
 
 ```sh
 curl --noproxy '*' -fsS http://127.0.0.1:4780/api/health
@@ -42,7 +43,7 @@ Run this on the desktop or Ubuntu laptop and keep the SSH process open.
 This is the `-L 4781:127.0.0.1:4780` forward with an explicit loopback bind.
 
 ```sh
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4781:127.0.0.1:4780 -- user@192.168.1.20
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4781:127.0.0.1:4780 -- dev
 ```
 
 In another client terminal check the destination, then open
@@ -67,14 +68,16 @@ dev continue while its daemon runs.
 
 ### Save the connection in Remotes
 
-On the client workspace, add a profile with these values. The URL is the
-browser destination. The SSH host is the machine that runs the daemon.
+In Orbit 0.16.0, open the **local daemon's** Workspace on the client.
+Click the host badge, choose **Settings & Remotes** and use **Add Profile**
+with these values. The URL points to the client end of the tunnel. The SSH
+host is the machine that runs the daemon.
 
 ```json
 {
   "name": "dev",
   "url": "http://127.0.0.1:4781",
-  "ssh_host": "user@192.168.1.20",
+  "ssh_host": "dev",
   "remote_port": 4780,
   "local_port": 4781,
   "use_mullvad_exclude": false,
@@ -88,6 +91,15 @@ bypass the VPN. Check the preview for `mullvad-exclude` since the prefix is
 omitted when the helper is unavailable. Profiles live in
 `~/.orbit-agy/remotes.json` (mode `0600`, directory `0700`). Observers can read
 them. Keep credentials out of every field, including notes and URLs.
+
+The [daemon settings](guide.md#daemon-settings) in the same panel belong
+to the selected host. To change dev's Forgejo or Gitea server, LAN viewer,
+new project defaults or Codex profile, open the forwarded Workspace and
+verify its host and role first. A controller can save non-secret values in
+`~/.orbit-agy/settings.json` (mode `0600`) on dev. Environment variables
+on that daemon override saved values. Check the **Env override** badges or
+run `orbit-ctl --profile dev settings` from an authorized client. Saving
+these settings leaves the client's `remotes.json` unchanged.
 
 ### Onboard agents on both hosts
 
@@ -162,7 +174,7 @@ the target is dev. For paired instances use the browser workflow below.
 umask 077
 python3 -I orbit_ctl.py export --url http://127.0.0.1:4780 --out "$HOME/orbit-local.json"
 python3 -I orbit_ctl.py import --url http://127.0.0.1:4781 --file "$HOME/orbit-local.json" \
-  --mode merge --remap "$HOME/Projects=/home/user/Projects"
+  --mode merge --remap "$HOME/Projects=/srv/projects"
 ```
 
 1. **Export** from port 4780. Keep host-specific preferences and conversation
@@ -172,7 +184,7 @@ python3 -I orbit_ctl.py import --url http://127.0.0.1:4781 --file "$HOME/orbit-l
    source, then select the file, choose `merge`, enter the old and new prefixes
    and choose **Preview import** on the target. The longest complete directory
    prefix wins. The example maps `$HOME/Projects/app` on the client to
-   `/home/user/Projects/app` on dev and leaves `$HOME/Projects-old` alone.
+   `/srv/projects/app` on dev and leaves `$HOME/Projects-old` alone.
    Check counts and resolve missing project directories before applying.
 3. **Apply** the reviewed merge by repeating the import with `--apply` or
    choosing **Apply import**. Preview again after changing any inputs.

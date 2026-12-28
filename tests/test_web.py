@@ -105,6 +105,7 @@ class WebTests(unittest.TestCase):
         self.assertIn("try { terminal.fit(); } catch {}", js)
         self.assertIn("prepareInitialReplay(bytes, s.harness)", js)
         self.assertIn("if (replay.autoRepaint) autoRepaintPending = true", js)
+        self.assertNotRegex(js, r"\b(?:AGY|CODEX)_RECOVER\b")
         match = re.search(r"scrollback:\s*(\d+)", js)
         self.assertIsNotNone(match)
         self.assertGreaterEqual(int(match.group(1)), 10000)
@@ -235,6 +236,195 @@ class WebTests(unittest.TestCase):
                        "hostSwitcher.wsPrefix()", "X-Orbit-Expected-Daemon-Id",
                        "daemon_mismatch", "host_offline"):
             self.assertIn(symbol, js)
+
+    def test_wave14_settings_git_remotes_and_files_wired(self):
+        html = (WEB / "index.html").read_text(encoding="utf-8")
+        js = (WEB / "app.js").read_text(encoding="utf-8")
+        self.assertIn('href="/static/settings_ui.css"', html)
+        self.assertIn('href="/static/files_ui.css"', html)
+        self.assertIn('from "/static/settings_ui.js"', js)
+        self.assertIn('from "/static/files_ui.js"', js)
+        for symbol in ("createSettingsPanel", "createFilesPanel", "createGitRemotesPanel",
+                       "function openFiles(", "function openGitRemotes(", "Settings & Remotes",
+                       "onOpenFiles"):
+            self.assertIn(symbol, js)
+
+    def test_toolbar_and_project_actions_can_wrap(self):
+        css = (WEB / "app.css").read_text(encoding="utf-8")
+        for selector in ("#toolbar", "#context", ".context-actions"):
+            with self.subTest(selector=selector):
+                self.assertRegex(css, re.escape(selector) + r"\s*\{[^}]*flex-wrap:\s*wrap")
+        self.assertRegex(css, r"\.context-actions\s*\{[^}]*max-width:\s*100%")
+
+    def run_settings_client(self, checks):
+        js = (WEB / "app.js").read_text(encoding="utf-8")
+        # Run the actual connection, host selection and dialog handlers without starting a terminal.
+        client = js[js.index("const $ ="):js.index("async function spawn(")]
+        helpers = r"""
+            import assert from "node:assert/strict";
+            import {createCodexProfileSelect} from "./web/fleet_ui.js";
+            const nodes = new Map();
+            function element(tag) {
+              return {
+                tag, children: [], dataset: {}, value: "", classList: {add() {}, remove() {}},
+                get options() { return this.children; },
+                append(...items) { this.children.push(...items); },
+                add(item) { this.append(item); },
+                prepend(item) { this.children.unshift(item); },
+                replaceChildren(...items) { this.children = items; },
+                addEventListener(type, listener) { this["on" + type] = listener; },
+                showModal() { this.open = true; }, close() { this.open = false; },
+                setAttribute() {}, focus() {}, insertBefore() {},
+                querySelector(key) {
+                  if (!nodes.has(key)) nodes.set(key, element(key));
+                  return nodes.get(key);
+                }
+              };
+            }
+            function Option(text, value) { this.value = value; }
+            const document = Object.assign(element(), {
+              createElement: element, createElementNS: (_, tag) => element(tag), querySelectorAll: () => []
+            });
+            const window = element(), location = {host: "localhost"};
+            function setInterval() {}
+            function createActivityPulse() {}
+            function createHostSwitcher({onSelectHost}) {
+              return {onSelectHost, isActive: () => false, apiPrefix: () => "", expectedDaemonId: () => ""};
+            }
+            function closeStreams() {}
+            function render() {}
+            const chats = () => [], projectGroups = () => [];
+            let onSaved, lastPanel, initialLoad;
+            function createSettingsPanel(options) { onSaved = options.onSaved; return createRemotesPanel(); }
+            function createRemotesPanel() { return {element: element(), refresh() {}}; }
+            function servicePanel() {
+              return lastPanel = {element: element(), loads: 0, refresh() { this.loads++; return initialLoad; }};
+            }
+            const createForgejoPanel = servicePanel, createGitRemotesPanel = servicePanel,
+                  createLanStatusPanel = servicePanel;
+            const calls = [], replies = {
+              "/api/health": {bind_mode: "loopback"},
+              "/api/auth/me": {authenticated: true, role: "controller", loopback: true},
+              "/api/projects?include_archived=1": {projects: []}, "/api/sessions": {sessions: []},
+              "/api/groups": {groups: []}, "/api/accounts": {accounts: []},
+              "/api/shared-servers": {profiles: [{name: "dev"}, {name: "light"}]}
+            };
+            async function fetch(path) {
+              calls.push(path);
+              const body = await replies[path];
+              return {ok: !!body, status: body ? 200 : 404, json: async () => body};
+            }
+            const settle = () => new Promise(resolve => setImmediate(resolve));
+            function projectHarness() {
+              $("#new-project").onclick();
+              const form = $("#content").children[0];
+              return form.children.find(field => field.textContent === "Default harness").children[0].value;
+            }
+        """
+        result = subprocess.run(["node", "--input-type=module"], cwd=ROOT, input=helpers + client + checks,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is unavailable")
+    def test_effective_project_and_codex_defaults(self):
+        self.run_settings_client("""
+            replies["/api/settings"] = {settings: {default_harness: "agy"},
+              effective: {default_harness: "shell", default_codex_profile: "light"}};
+            await refresh();
+            await settle();
+            assert.equal(projectHarness(), "shell");
+            const harness = chooseHarness("codex", harnesses);
+            const profile = chooseCodexProfile(harness);
+            assert.equal(profile.value, "light");
+            harness.value = "agy";
+            harness.onchange();
+            assert.ok(profile.disabled);
+            assert.equal(profile.value, "");
+            harness.value = "codex";
+            harness.onchange();
+            assert.equal(profile.value, "light");
+            await refresh();
+            assert.equal(calls.filter(path => path === "/api/settings").length, 1);
+
+            $("#host").onclick();
+            $("#content").children[1].onclick();
+            onSaved({effective: {default_harness: "codex", default_codex_profile: "dev"}});
+            assert.equal(projectHarness(), "codex");
+            assert.equal(chooseCodexProfile(harness).value, "dev");
+            onSaved({effective: {default_harness: "unknown", default_codex_profile: "missing"}});
+            assert.equal(projectHarness(), "agy");
+            profile.value = "dev";
+            harness.onchange();
+            assert.equal(profile.value, "dev");
+        """)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is unavailable")
+    def test_host_switch_and_late_settings_responses(self):
+        self.run_settings_client("""
+            let finishRead, finishPoll;
+            replies["/api/settings"] = new Promise(resolve => finishRead = resolve);
+            await refresh();
+            assert.equal($("#connection").className, "online");
+            $("#host").onclick();
+            $("#content").children[1].onclick();
+            onSaved({effective: {default_harness: "shell"}});
+            finishRead({effective: {default_harness: "codex"}});
+            await settle();
+            assert.equal(projectHarness(), "shell");
+
+            replies["/api/health"] = new Promise(resolve => finishPoll = resolve);
+            const oldPoll = refresh();
+            replies["/api/health"] = {};
+            replies["/api/settings"] = new Promise(resolve => finishRead = resolve);
+            hostSwitcher.onSelectHost();
+            assert.deepEqual(effectiveSettings, {});
+            assert.deepEqual(codexProfiles, []);
+            await settle();
+            assert.equal(calls.filter(path => path === "/api/settings").length, 2);
+            finishPoll({});
+            await oldPoll;
+            delete replies["/api/settings"];  // An older daemon returns 404.
+            hostSwitcher.onSelectHost();
+            await settle();
+            finishRead({effective: {default_harness: "codex"}});
+            await settle();
+            assert.equal(calls.filter(path => path === "/api/settings").length, 3);
+            assert.equal($("#connection").className, "online");
+            assert.equal(projectHarness(), "agy");
+        """)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is unavailable")
+    def test_settings_save_refreshes_only_the_open_service_panel(self):
+        self.run_settings_client("""
+            await refresh();
+            for (const open of [$("#forgejo").onclick, $("#lan-status").onclick,
+                                () => openGitRemotes({id: 1, name: "demo"})]) {
+              $("#host").onclick();
+              $("#content").children[1].onclick();
+              modal.close();
+              let finish;
+              initialLoad = new Promise(resolve => finish = resolve);
+              open();
+              const pending = onSaved({effective: {}});
+              assert.equal(lastPanel.loads, 1);
+              finish();
+              await pending;
+              assert.equal(lastPanel.loads, 2);
+              modal.close();
+              await onSaved({effective: {}});
+              assert.equal(lastPanel.loads, 2);
+            }
+            let finish;
+            initialLoad = new Promise(resolve => finish = resolve);
+            $("#forgejo").onclick();
+            const oldPanel = lastPanel;
+            const pending = onSaved({effective: {}});
+            $("#lan-status").onclick();
+            finish();
+            await pending;
+            assert.equal(oldPanel.loads, 1);
+            assert.equal(lastPanel.loads, 1);
+        """)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is unavailable")
     def test_javascript_syntax(self):

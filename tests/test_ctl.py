@@ -52,7 +52,7 @@ class OrbitCtlTests(unittest.TestCase):
         script = Path(ctl.__file__).resolve()
         result = subprocess.run([sys.executable, "-I", "-B", str(script), "--help"],
                                 cwd="/", env={}, capture_output=True, text=True, check=True)
-        for subcommand in ("spawn", "send", "status", "summary", "board"):
+        for subcommand in ("spawn", "send", "status", "summary", "board", "settings", "git-remotes", "files"):
             self.assertIn(subcommand, result.stdout)
 
     def test_status_environment_and_flag_precedence(self):
@@ -284,6 +284,212 @@ class OrbitCtlTests(unittest.TestCase):
         self.assertEqual(req.full_url, BASE + "/api/forgejo/summary?refresh=1")
         self.assertIn("owner/app", self.output)
         self.assertIn("ci=success", self.output)
+
+    def test_settings_default_show_and_effective_overrides(self):
+        saved = {"forgejo_provider": "auto", "forgejo_repos": ["team/app", "team/lib"],
+                 "default_harness": "shell", "use_mullvad_exclude": False}
+        reply = {"schema": 1, "settings": saved, "effective": dict(saved, forgejo_provider="gitea"),
+                 "overrides": ["forgejo_provider"], "path": "/tmp/settings.json"}
+        for args, human in [(["settings"], False), (["settings", "show"], True)]:
+            request, = self.invoke(args, reply, human=human)
+            self.assertEqual(request.full_url, BASE + "/api/settings")
+            self.assertEqual(request.get_method(), "GET")
+            self.assertIsNone(request.data)
+        self.assertIn("forgejo_provider = gitea", self.output)
+        self.assertIn("environment override, saved = auto", self.output)
+        self.assertIn("team/app, team/lib", self.output)
+        self.assertIn("use_mullvad_exclude = no", self.output)
+
+    def test_settings_set_wire_fields(self):
+        fields = {
+            "forgejo_url": "http://localhost:3000", "forgejo_repos": ["team/app", "team/lib"],
+            "forgejo_provider": "forgejo", "forgejo_token_path": "/run/orbit/forgejo.token",
+            "use_mullvad_exclude": True, "lan_viewer_url": "http://localhost:8080",
+            "default_harness": "codex", "default_codex_profile": "review",
+        }
+        request, = self.invoke(
+            ["--group", "4", "settings", "--session", "9", "set",
+             "--forgejo-url", fields["forgejo_url"], "--forgejo-repos", "team/app, team/lib ",
+             "--forgejo-provider", "forgejo", "--forgejo-token-path", fields["forgejo_token_path"],
+             "--mullvad-exclude", "--lan-viewer-url", fields["lan_viewer_url"],
+             "--default-harness", "codex", "--default-codex-profile", "review"],
+            {"schema": 1, "settings": fields, "effective": fields, "overrides": []},
+            env={"ORBIT_TOKEN": "test-auth"},
+        )
+        self.assertEqual(request.get_method(), "PATCH")
+        self.assertEqual(request.full_url, BASE + "/api/settings")
+        self.assertEqual(request.get_header("Content-type"), "application/json; charset=utf-8")
+        self.assertEqual(json.loads(request.data), fields)
+        self.assertNotIn("test-auth", self.output)
+
+    def test_settings_set_preserves_omissions_empty_strings_and_false(self):
+        for flags, expected in [
+            (["--default-harness", "agy"], {"default_harness": "agy"}),
+            (["--no-mullvad-exclude"], {"use_mullvad_exclude": False}),
+            (["--forgejo-repos", "", "--default-codex-profile", "", "--forgejo-token-path", ""],
+             {"forgejo_repos": [], "default_codex_profile": "", "forgejo_token_path": ""}),
+        ]:
+            with self.subTest(flags=flags):
+                request, = self.invoke(["settings", "set", *flags], {"settings": expected})
+                self.assertEqual(request.get_method(), "PATCH")
+                self.assertEqual(json.loads(request.data), expected)
+
+    def test_settings_invalid_updates_are_local_and_private(self):
+        client = Mock()
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            ctl.run(client, ctl.build_parser().parse_args(["settings", "set"]))
+        client.request.assert_not_called()
+        for flags in (
+            ["--forgejo-token", "fictional"], ["--forgejo-token=fictional"], ["--token", "fictional"],
+            ["--forgejo-token-path", "fictional"], ["--forgejo-url", "http://user:fictional@localhost"],
+            ["--default-codex-profile", "token=fictional"], ["--forgejo-provider", "other"],
+            ["--default-harness", "other"], ["--mullvad-exclude", "--no-mullvad-exclude"],
+        ):
+            with self.subTest(option=flags[0].split("=")[0]):
+                self.assertEqual(self.invoke(["settings", "set", *flags], success=False), [])
+                self.assertNotIn("fictional", self.output)
+        self.assertEqual(self.invoke(["settings", "show", "--default-harness", "shell"], success=False), [])
+
+    def test_project_reads_precedence_and_session_lookup(self):
+        for command in ("git-remotes", "files", "worktrees"):
+            with self.subTest(command=command):
+                env = {"ORBIT_PROJECT_ID": "5", "ORBIT_SESSION_ID": "9"}
+                request, = self.invoke([command, "--project", "3"], {}, env=env)
+                self.assertEqual(request.full_url, BASE + f"/api/projects/3/{command}")
+                request, = self.invoke([command, "--session", "8"], {}, env=env)
+                self.assertEqual(request.full_url, BASE + f"/api/projects/5/{command}")
+                for options, sid in [([], 9), (["--session", "8"], 8)]:
+                    lookup, request = self.invoke([command, *options], {"session": {"project_id": 6}}, {},
+                                                  env={"ORBIT_SESSION_ID": "9"})
+                    self.assertEqual(lookup.full_url, BASE + f"/api/sessions/{sid}")
+                    self.assertEqual(request.full_url, BASE + f"/api/projects/6/{command}")
+                    self.assertEqual(request.get_method(), "GET")
+                self.assertEqual(self.invoke([command], success=False), [])
+                self.assertIn("--project", self.output)
+
+    def test_git_remotes_selected_branch_and_human_summary(self):
+        reply = {
+            "project_id": 3, "branch": "topic/a+b", "current_branch": "local", "short_sha": "abc12345",
+            "remote": "fork&one", "upstream": "fork&one/topic/a+b", "ahead": 1, "behind": 2,
+            "remotes": [{"name": "fork&one", "fetch_url": "https://example.org/a/b.git",
+                         "push_url": "ssh://example.org/a/b.git", "is_local_or_lan": False}],
+            "unpushed_commits": [{"short_sha": "abc12345", "subject": "Fix the parser"}],
+        }
+        argv = ["git-remotes", "--project", "3", "--remote", "fork&one", "--branch", "topic/a+b"]
+        for human in (False, True):
+            request, = self.invoke(argv, reply, human=human)
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(request.full_url, BASE + "/api/projects/3/git-remotes?remote=fork%26one&branch=topic%2Fa%2Bb")
+        for item in ("branch=local", "HEAD=abc12345", "upstream=fork&one/topic/a+b", "ahead=1", "behind=2",
+                     "https://example.org/a/b.git", "push=ssh://example.org/a/b.git", "Fix the parser"):
+            self.assertIn(item, self.output)
+
+    def test_git_remotes_without_upstream(self):
+        reply = {"project_id": 3, "branch": None, "short_sha": "abc12345", "upstream": None,
+                 "remotes": [], "unpushed_commits": [], "ahead": 0, "behind": 0}
+        request, = self.invoke(["git-remotes", "--project", "3"], reply, human=True)
+        self.assertEqual(request.full_url, BASE + "/api/projects/3/git-remotes")
+        self.assertIn("detached", self.output)
+        self.assertIn("upstream=(none)", self.output)
+        self.assertIn("Remotes (0)", self.output)
+        self.assertNotIn("None", self.output)
+
+        reply.update(current_branch="local", remote="origin", branch="main", remote_sha=None)
+        request, = self.invoke(["git-remotes", "--project", "3", "--remote", "origin"], reply, human=True)
+        self.assertEqual(request.full_url, BASE + "/api/projects/3/git-remotes?remote=origin")
+        self.assertIn("branch=local", self.output)
+        self.assertIn("target=origin/main (no local tracking ref)", self.output)
+
+    def test_files_list_and_implicit_list(self):
+        reply = {
+            "project_id": 3, "worktree": "wt-1", "root": "/tmp/project", "path": "docs/a & b",
+            "truncated": True, "entries": [
+                {"name": "src", "kind": "dir", "size": 4096, "git_status": None},
+                {"name": ".notes", "kind": "file", "size": 12, "git_status": "M"},
+            ],
+        }
+        for action, human in [([], False), (["list"], True)]:
+            request, = self.invoke(
+                ["files", "--project", "3", *action, "--worktree", "wt-1", "--path", "docs/a & b",
+                 "--hidden", "--limit", "2"], reply, human=human,
+            )
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(request.full_url, BASE + "/api/projects/3/files?"
+                             "path=docs%2Fa+%26+b&worktree=wt-1&include_hidden=1&limit=2")
+        for item in ("worktree=wt-1", "docs/a & b", "[truncated]", "src", ".notes", "12 B", "M "):
+            self.assertIn(item, self.output)
+        self.assertNotIn(reply["root"], self.output)
+
+    def test_files_preview_query_and_text(self):
+        reply = {"project_id": 3, "worktree": "wt-2", "path": "src/π +#.py", "binary": False,
+                 "size": 100, "lines": 2, "truncated": True, "content": "First\ntoken=[redacted]\n"}
+        for human in (False, True):
+            request, = self.invoke(
+                ["files", "preview", "--project", "3", reply["path"], "--worktree", "wt-2",
+                 "--max-bytes", "64", "--max-lines", "2"], reply, human=human,
+            )
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(request.full_url, BASE + "/api/projects/3/file-preview?"
+                             "path=src%2F%CF%80+%2B%23.py&worktree=wt-2&max_bytes=64&max_lines=2")
+        self.assertIn("worktree=wt-2", self.output)
+        self.assertIn("src/π +#.py", self.output)
+        self.assertIn("[truncated]", self.output)
+        self.assertTrue(self.output.endswith(reply["content"]))
+
+    def test_files_preview_binary_and_session_fallback(self):
+        reply = {"project_id": 3, "path": "image.bin", "binary": True, "size": 42,
+                 "lines": 0, "content": None, "worktree": None, "truncated": False}
+        lookup, request = self.invoke(
+            ["files", "preview", "image.bin"], {"session": {"project_id": 3}}, reply,
+            env={"ORBIT_SESSION_ID": "9"}, human=True,
+        )
+        self.assertEqual(lookup.full_url, BASE + "/api/sessions/9")
+        self.assertEqual(request.full_url, BASE + "/api/projects/3/file-preview?path=image.bin")
+        self.assertIn("image.bin", self.output)
+        self.assertIn("binary", self.output)
+        self.assertNotIn("None", self.output)
+
+    def test_files_limits_and_actions_checked_before_lookup(self):
+        for flags in (
+            ["list", "--limit", "0"], ["--limit", "501"], ["list", "extra"],
+            ["preview"], ["preview", ""], ["preview", "x", "--max-bytes", "262145"],
+            ["preview", "x", "--max-lines", "2001"], ["preview", "x", "--max-lines", "-1"],
+            ["preview", "x", "--path", "extra"], ["--hidden", "preview", "x"],
+            ["list", "--max-bytes", "10"],
+        ):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.invoke(["files", *flags], env={"ORBIT_SESSION_ID": "9"},
+                                             success=False), [])
+        request, = self.invoke(["files", "preview", "x", "--project", "3",
+                                "--max-bytes", "262144", "--max-lines", "2000"], {})
+        self.assertEqual(request.full_url, BASE + "/api/projects/3/file-preview?path=x&max_bytes=262144&max_lines=2000")
+
+    def test_sensitive_text_masked_in_human_and_json_output(self):
+        replies = [
+            (["settings"], {"settings": {}, "effective": {"forgejo_token": "fictional"}}),
+            (["git-remotes"], {"project_id": 3, "branch": "main", "remotes": [
+                {"name": "origin", "fetch_url": "https://user:fictional@example.org/repo?key=fictional"}],
+                "unpushed_commits": [{"short_sha": "abc12345", "subject": "Update password=fictional"}]}),
+            (["files", "preview", "x"], {"project_id": 3, "path": "x", "binary": False, "size": 42,
+                                        "lines": 1, "content": "\x1b[31mtoken=fictional\x1b[0m test-auth"}),
+        ]
+        for argv, reply in replies:
+            for prefix in ([], ["--json"]):
+                with self.subTest(argv=argv, prefix=prefix):
+                    self.invoke([*prefix, *argv], reply, env={"ORBIT_PROJECT_ID": "3", "ORBIT_TOKEN": "test-auth"},
+                                human=True)
+                    if prefix:
+                        self.assertIsInstance(json.loads(self.output), dict)
+                    self.assertNotIn("fictional", self.output)
+                    self.assertNotIn("test-auth", self.output)
+                    self.assertNotIn("\x1b", self.output)
+
+    def test_project_read_errors_do_not_echo_credentials(self):
+        body = b'{"error":{"message":"Preview blocked: password=fictional"}}'
+        error = HTTPError(BASE + "/api/projects/3/file-preview", 403, "Forbidden", {}, io.BytesIO(body))
+        self.invoke(["files", "preview", "x", "--project", "3"], error, success=False)
+        self.assertIn("HTTP 403", self.output)
+        self.assertNotIn("fictional", self.output)
 
     def test_lan_snapshot_and_restart_commands(self):
         lan_reply = {

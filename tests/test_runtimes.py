@@ -27,7 +27,7 @@ ROOT_FILES = {
 }
 LIB_MODULES = {
     "daemon": ("db auth ws pty exec harnesses groups dispatch worktrees batch recovery search "
-               "portable remotes shared forgejo lan_viewer waves doctor agent_kit"),
+               "portable remotes settings files shared forgejo lan_viewer waves doctor agent_kit"),
     "workspace": "remotes forgejo lan_viewer ws",
     "hub": "forgejo lan_viewer remotes",
     "accounts": "db checkin chrome launch",

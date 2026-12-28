@@ -44,6 +44,10 @@ def sibling(name):
 
 groups = sibling("orbit_groups")
 DEFAULT_URL = "http://127.0.0.1:4780"
+_SETTING_FIELDS = (
+    "forgejo_url", "forgejo_repos", "forgejo_provider", "forgejo_token_path",
+    "use_mullvad_exclude", "lan_viewer_url", "default_harness", "default_codex_profile",
+)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -116,22 +120,31 @@ def _env_id(name: str) -> int | None:
         raise ValueError(f"{name} must be a positive integer.") from None
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse normally echoes unknown options and their values to stderr.
+        if re.search(r"--[\w-]*(?:token|password|secret|api-key)[=\s]", message):
+            message = "Keep credentials off the command line. Use --forgejo-token-path for settings."
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Suppressed defaults let explicit options work on either side of the verb.
     common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS,
                                      allow_abbrev=False)
     common.add_argument("--url", "--daemon-url", help="loopback ORBIT_DAEMON_URL")
     common.add_argument("--profile", help="remote profile name from ~/.orbit-agy/remotes.json")
-    common.add_argument("--token", help="daemon bearer (prefer ORBIT_TOKEN)")
     common.add_argument("--group", type=_id, metavar="ID", help="override ORBIT_GROUP_ID")
     common.add_argument("--session", type=_id, metavar="ID", help="session ID or board author")
     common.add_argument("--json", action="store_true", help="write the daemon response as JSON")
-    parser = argparse.ArgumentParser(prog="orbit-ctl", parents=[common], allow_abbrev=False,
-                                     description=__doc__)
+    settings_options = argparse.ArgumentParser(add_help=False, parents=[common])
+    settings_options.add_argument("--token", help=argparse.SUPPRESS, default=argparse.SUPPRESS)
+    common.add_argument("--token", help="daemon bearer (prefer ORBIT_TOKEN)")
+    parser = _ArgumentParser(prog="orbit-ctl", parents=[common], allow_abbrev=False, description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
 
-    def command(name, help_text):
-        return commands.add_parser(name, parents=[common], allow_abbrev=False, help=help_text)
+    def command(name, help_text, *, parent=commands, options=common, **kwargs):
+        return parent.add_parser(name, parents=[options], allow_abbrev=False, help=help_text, **kwargs)
 
     spawn = command("spawn", "start an unmodified CLI in a project or group")
     spawn.add_argument("--harness", required=True, choices=("agy", "codex", "shell"))
@@ -188,6 +201,47 @@ def build_parser() -> argparse.ArgumentParser:
 
     worktrees = command("worktrees", "list Orbit worktrees for a project")
     worktrees.add_argument("--project", type=_id, metavar="ID")
+
+    settings = command("settings", "show or update daemon settings", options=settings_options)
+    settings_actions = settings.add_subparsers(dest="action")
+    settings.set_defaults(action="show")
+    command("show", "show effective settings and environment overrides (default)",
+            parent=settings_actions, options=settings_options)
+    update = command("set", "update only the supplied settings", parent=settings_actions, options=settings_options)
+    update.add_argument("--forgejo-url", metavar="URL")
+    update.add_argument("--forgejo-repos", metavar="LIST", help="comma-separated owner/repo names, empty clears")
+    update.add_argument("--forgejo-provider", choices=("auto", "forgejo", "gitea", "git"))
+    update.add_argument("--forgejo-token-path", metavar="PATH", help="absolute file path on the daemon host")
+    vpn = update.add_mutually_exclusive_group()
+    vpn.add_argument("--mullvad-exclude", dest="use_mullvad_exclude", action="store_true", default=None)
+    vpn.add_argument("--no-mullvad-exclude", dest="use_mullvad_exclude", action="store_false")
+    update.add_argument("--lan-viewer-url", metavar="URL")
+    update.add_argument("--default-harness", choices=("agy", "codex", "shell"))
+    update.add_argument("--default-codex-profile", metavar="PROFILE")
+
+    git_remotes = command("git-remotes", "compare HEAD with locally tracked Git branches")
+    git_remotes.add_argument("--project", type=_id, metavar="ID")
+    git_remotes.add_argument("--remote", metavar="NAME")
+    git_remotes.add_argument("--branch", metavar="NAME")
+
+    files = command("files", "list project files or preview a file")
+    file_actions = files.add_subparsers(dest="action")
+    files.set_defaults(action="list")
+    listing = command("list", "list a directory (default)", parent=file_actions,
+                      argument_default=argparse.SUPPRESS)
+    preview = command("preview", "read a bounded, redacted file preview", parent=file_actions,
+                      argument_default=argparse.SUPPRESS)
+    # Keep scope flags supplied before the action, including the implicit list.
+    for sub in (files, listing, preview):
+        sub.add_argument("--project", type=_id, metavar="ID")
+        sub.add_argument("--worktree", metavar="NAME")
+    for sub in (files, listing):
+        sub.add_argument("--path", metavar="REL", help="directory relative to the selected root")
+        sub.add_argument("--hidden", action="store_true", help="include hidden entries")
+        sub.add_argument("--limit", type=_id, metavar="N", help="maximum entries (1-500)")
+    preview.add_argument("rel_path", help="file relative to the selected root")
+    preview.add_argument("--max-bytes", type=_id, default=None, metavar="N", help="byte limit (1-262144)")
+    preview.add_argument("--max-lines", type=_id, default=None, metavar="N", help="line limit (1-2000)")
 
     forgejo = command("forgejo", "show cached read-only Forgejo CI and PR summary")
     forgejo.add_argument("--refresh", action="store_true", help="bypass cache TTL")
@@ -412,6 +466,57 @@ def _wait_for_events(client: Client, group_id: int, args: argparse.Namespace) ->
         time.sleep(min(args.interval, remaining))
 
 
+def _settings(client: Client, args: argparse.Namespace) -> dict:
+    if hasattr(args, "token"):
+        raise ValueError("Keep credentials off the settings command line.")
+    if args.action != "set":
+        return client.request("settings")
+    patch = {key: value for key, value in vars(args).items() if key in _SETTING_FIELDS and value is not None}
+    if not patch:
+        raise ValueError("Specify at least one option for settings set.")
+    if "forgejo_repos" in patch:
+        repos = patch["forgejo_repos"].strip()
+        patch["forgejo_repos"] = [repo.strip() for repo in repos.split(",")] if repos else []
+    # Reject credentials locally. The validator fills defaults, which must stay out of PATCH.
+    sibling("orbit_settings").validate_settings(patch)
+    return client.request("settings", patch, method="PATCH")
+
+
+def _project_id(client: Client, args: argparse.Namespace) -> int:
+    project_id = getattr(args, "project", None) or _env_id("ORBIT_PROJECT_ID")
+    if not project_id:
+        sid = getattr(args, "session", None) or _env_id("ORBIT_SESSION_ID")
+        if sid:
+            project_id = client.request(f"sessions/{sid}")["session"]["project_id"]
+    if not project_id:
+        raise ValueError("Specify --project or set ORBIT_PROJECT_ID.")
+    return project_id
+
+
+def _project_get(client: Client, args: argparse.Namespace, resource: str, **params) -> dict:
+    path = f"projects/{_project_id(client, args)}/{resource}"
+    query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    return client.request(f"{path}?{query}" if query else path)
+
+
+def _files(client: Client, args: argparse.Namespace) -> dict:
+    if args.action == "preview":
+        if args.path is not None or args.hidden or args.limit is not None:
+            raise ValueError("--path, --hidden and --limit are only valid for files list.")
+        if not args.rel_path:
+            raise ValueError("Specify a relative file path for files preview.")
+        if args.max_bytes is not None and args.max_bytes > 262144:
+            raise ValueError("--max-bytes must be between 1 and 262144.")
+        if args.max_lines is not None and args.max_lines > 2000:
+            raise ValueError("--max-lines must be between 1 and 2000.")
+        return _project_get(client, args, "file-preview", path=args.rel_path, worktree=args.worktree,
+                            max_bytes=args.max_bytes, max_lines=args.max_lines)
+    if args.limit is not None and args.limit > 500:
+        raise ValueError("--limit must be between 1 and 500.")
+    return _project_get(client, args, "files", path=args.path, worktree=args.worktree,
+                        include_hidden=1 if args.hidden else None, limit=args.limit)
+
+
 def run(client: Client, args: argparse.Namespace) -> dict:
     session = getattr(args, "session", None)
     group = getattr(args, "group", None)
@@ -491,14 +596,16 @@ def run(client: Client, args: argparse.Namespace) -> dict:
         return {"group_id": group, "since_id": args.since_id, "digest": text}
     if args.command == "doctor":
         return client.request("doctor?network=1" if args.network else "doctor")
+    if args.command == "settings":
+        return _settings(client, args)
+    if args.command == "git-remotes":
+        return _project_get(client, args, "git-remotes", remote=args.remote, branch=args.branch)
+    if args.command == "files":
+        return _files(client, args)
+    if args.command == "worktrees":
+        return _project_get(client, args, "worktrees")
     if args.command == "prune":
-        project_id = getattr(args, "project", None) or _env_id("ORBIT_PROJECT_ID")
-        if not project_id:
-            sid = session or _env_id("ORBIT_SESSION_ID")
-            if sid:
-                project_id = client.request(f"sessions/{sid}")["session"]["project_id"]
-        if not project_id:
-            raise ValueError("Specify --project or set ORBIT_PROJECT_ID.")
+        project_id = _project_id(client, args)
         return client.request(f"projects/{project_id}/worktrees/prune", {"dry_run": not args.apply})
     if args.command == "search":
         if not 1 <= args.limit <= 200:
@@ -586,15 +693,6 @@ def run(client: Client, args: argparse.Namespace) -> dict:
         return client.request("capabilities")
     if args.command == "context":
         return _context(client, args, group or _env_id("ORBIT_GROUP_ID"))
-    if args.command == "worktrees":
-        project_id = getattr(args, "project", None) or _env_id("ORBIT_PROJECT_ID")
-        if not project_id:
-            sid = session or _env_id("ORBIT_SESSION_ID")
-            if sid:
-                project_id = client.request(f"sessions/{sid}")["session"]["project_id"]
-        if not project_id:
-            raise ValueError("Specify --project or set ORBIT_PROJECT_ID.")
-        return client.request(f"projects/{project_id}/worktrees")
     if args.command == "summary":
         session = _one(args.session_id, session)
         if session and group:
@@ -642,7 +740,106 @@ def run(client: Client, args: argparse.Namespace) -> dict:
     return client.request(path)
 
 
+def _safe_readout(data: dict | str, token: str) -> dict | str:
+    """Protect both output modes from credentials in Git subjects and project text."""
+    batch = sibling("orbit_batch")
+
+    def clean(value, key=""):
+        if key != "forgejo_token_path" and re.search(r"token|password|secret|authorization|api_key", key, re.I):
+            return "[redacted]"
+        if isinstance(value, dict):
+            return {k: clean(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if not isinstance(value, str):
+            return value
+        # Strip terminal escapes first: a color code can hide a word boundary.
+        if "\x1b" in value:
+            value = batch.strip_ansi(value)
+        if token:
+            value = value.replace(token, "[redacted]")
+        if key in ("fetch_url", "push_url"):
+            value = sibling("orbit_forgejo").sanitize_remote_url(value)
+        if key in ("sha", "head_sha", "remote_sha"):
+            return value
+        value = re.sub(r"(://)[^/\s@]+@", r"\1[redacted]@", value)
+        value = re.sub(r"\b(?:Bearer\s+\S+|(?:gh[pousr]_|github_pat_|glpat-|sk-)[\w-]{12,})",
+                       "[redacted]", value, flags=re.IGNORECASE)
+        return batch.redact_summary(value)
+
+    return clean(data)
+
+
+def _display_settings(data: dict) -> str:
+    def value(item):
+        if isinstance(item, list):
+            return ", ".join(item) or "(none)"
+        if isinstance(item, bool):
+            return "yes" if item else "no"
+        return item or "(unset)"
+
+    lines = ["Effective settings"]
+    for key in _SETTING_FIELDS:
+        if key in data["effective"]:
+            line = f"  {key} = {value(data['effective'][key])}"
+            if key in data.get("overrides", []):
+                line += f"  (environment override, saved = {value(data['settings'].get(key))})"
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _display_git_remotes(data: dict) -> str:
+    branch = data.get("current_branch", data.get("branch")) or "(detached)"
+    head = data.get("short_sha") or data.get("head_sha") or "(unborn)"
+    lines = [f"Project #{data['project_id']} Git  branch={branch}  HEAD={head}"]
+    if data.get("remote") and not data.get("upstream"):
+        lines.append(f"  target={data['remote']}/{data.get('branch') or '?'} (no local tracking ref)")
+    lines.append(f"  upstream={data.get('upstream') or '(none)'}  "
+                 f"ahead={data.get('ahead', 0)}  behind={data.get('behind', 0)}")
+    lines.append(f"Remotes ({len(data['remotes'])})")
+    for remote in data["remotes"]:
+        fetch, push = remote.get("fetch_url"), remote.get("push_url")
+        line = f"  {remote['name']}  {fetch or '-'}"
+        if push and push != fetch:
+            line += f"  push={push}"
+        lines.append(line)
+    commits = data["unpushed_commits"]
+    lines.append(f"Unpushed commits ({len(commits)} shown)")
+    for commit in commits:
+        sha = commit.get("short_sha") or commit.get("sha", "")
+        lines.append(f"  {sha}  {commit.get('subject', '')}".rstrip())
+    return "\n".join(lines)
+
+
+def _display_files(data: dict) -> str:
+    scope = f"Project #{data['project_id']}"
+    if data.get("worktree"):
+        scope += f"  worktree={data['worktree']}"
+    header = f"{scope}  {data['path'] or '.'}"
+    if data.get("truncated"):
+        header += "  [truncated]"
+    if "entries" in data:
+        count = len(data["entries"])
+        lines = [f"{header}  ({count} {'entry' if count == 1 else 'entries'})"]
+        for entry in data["entries"]:
+            status = entry.get("git_status") or ""
+            size = f"{entry['size']} B" if entry["kind"] == "file" else ""
+            lines.append(f"  {status:2}  {entry['kind']:7}  {size:>10}  {entry['name']}")
+        return "\n".join(lines)
+    if data["binary"]:
+        return f"{header}  ({data['size']} B, binary file)"
+    content = (data["content"] or "").removesuffix("\n")
+    unit = "line" if data["lines"] == 1 else "lines"
+    return f"{header}  ({data['size']} B, {data['lines']} {unit})\n{content}"
+
+
 def _display(data: dict) -> str:
+    if "effective" in data and "settings" in data:
+        return _display_settings(data)
+    if "remotes" in data and "unpushed_commits" in data:
+        return _display_git_remotes(data)
+    if "project_id" in data and "path" in data and ("entries" in data or "binary" in data):
+        return _display_files(data)
     if "summary" in data and "harness" in data and "result" in data:
         res = data["result"]
         state = "running" if res.get("running") else res.get("status", "unknown")
@@ -915,12 +1112,17 @@ def main(argv: list[str] | None = None) -> int:
     if url is None and getattr(args, "profile", None):
         url = groups.sibling("orbit_remotes").resolve_profile(args.profile)["url"]
     url = url or os.environ.get("ORBIT_DAEMON_URL", DEFAULT_URL)
+    protect_output = args.command in ("settings", "git-remotes", "files")
     try:
         data = run(Client(url, token), args)
+        if protect_output:
+            data = _safe_readout(data, token)
         if getattr(args, "json", False):
             print(json.dumps(data, ensure_ascii=False))
         else:
             output = _display(data)
+            if protect_output:
+                output = sibling("orbit_batch").strip_ansi(output)
             if getattr(args, "lines", None):
                 lines = output.splitlines()
                 output = "\n".join(lines[-args.lines:] if "events" in data else lines[:args.lines])
@@ -930,7 +1132,9 @@ def main(argv: list[str] | None = None) -> int:
         return int(any(r["status"] == "error" for r in data.get("results", [])))
     except (OSError, RuntimeError, ValueError, LookupError, TypeError, http.client.HTTPException) as exc:
         message = str(exc)
-        if token:
+        if protect_output:
+            message = _safe_readout(message, token)
+        elif token:
             message = message.replace(token, "[redacted]")
         print(f"orbit-ctl: {message}", file=sys.stderr)
         return 1

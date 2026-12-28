@@ -1,0 +1,41 @@
+.settings-panel {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap);
+  min-width: 0; container-type: inline-size; color: var(--text); overflow-wrap: anywhere;
+}
+.settings-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.settings-row > svg, .settings-saved { color: var(--mint); }
+.settings-row > span, .settings-status { font-size: 13px; }
+.settings-path, .settings-status { flex: 1 1 12rem; min-width: 0; }
+.settings-path { color: var(--muted); font: 13px/1.5 var(--mono); user-select: all; }
+.settings-panel button { padding: 8px 14px; margin-left: auto; }
+.settings-group {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start;
+  gap: var(--gap); min-width: 0; padding: var(--gap); margin: 0;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
+}
+.settings-group legend {
+  padding-inline: 5px; color: var(--mint); text-transform: uppercase;
+  font-size: 11px; font-weight: 650; letter-spacing: 1px;
+}
+.settings-group label { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 6px; }
+.settings-group small { font-size: 12px; line-height: 1.5; }
+.settings-group textarea { font-family: var(--mono); line-height: 1.45; }
+.settings-group .settings-check {
+  grid-template-columns: auto minmax(0, 1fr); align-items: center; align-self: center;
+  color: var(--text); column-gap: 8px;
+}
+.settings-check input {
+  grid-area: 1 / 1; width: 16px; height: 16px; margin: 0; accent-color: var(--mint);
+}
+.settings-check small { grid-column: 2; }
+.settings-override {
+  justify-self: start; max-width: 100%; padding: 3px 7px; border-radius: 5px;
+  background: var(--bg); color: var(--gold); font-family: var(--mono);
+}
+.settings-override:empty { display: none; }
+@container (max-width: 36rem) {
+  .settings-group { grid-template-columns: minmax(0, 1fr); }
+  .settings-path { order: 1; flex-basis: 100%; }
+  .settings-status { flex-basis: 100%; }
+  .settings-row button.primary { flex: 1 1 auto; }
+}

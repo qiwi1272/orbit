@@ -6,9 +6,11 @@ import gc
 from http.client import HTTPConnection
 import importlib.util
 import json
+import os
 from pathlib import Path
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1088,6 +1090,133 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
     async def _empty_events(self):
         if False:
             yield {}
+
+    async def test_wave13_settings_git_remotes_and_files(self):
+        settings_mod = orbitd.sibling("orbit_settings")
+        settings_dir = self.root / "orbit-cfg"
+        settings_dir.mkdir(mode=0o700)
+        settings_path = settings_dir / "settings.json"
+
+        class ScopedSettings:
+            @staticmethod
+            def resolve_effective_settings():
+                return settings_mod.resolve_effective_settings(path=settings_path, env={})
+
+            @staticmethod
+            def update_settings(patch):
+                return settings_mod.update_settings(patch, path=settings_path)
+
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / "hello.txt").write_text("hi\ntoken=supersecret\n", encoding="utf-8")
+        (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        git_env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
+                   "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        for cmd in (
+            ["git", "-C", str(repo), "init", "-b", "main"],
+            ["git", "-C", str(repo), "config", "user.name", "Orbit Test"],
+            ["git", "-C", str(repo), "config", "user.email", "test@orbit.invalid"],
+            ["git", "-C", str(repo), "remote", "add", "origin", "https://user:pass@example.invalid/org/repo.git"],
+            ["git", "-C", str(repo), "add", "hello.txt"],
+            ["git", "-C", str(repo), "commit", "-m", "Init"],
+        ):
+            subprocess.run(cmd, check=True, env=git_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        await self.start(require_auth=True, observer_token=True, settings=ScopedSettings())
+        controller = {"Authorization": "Bearer " + self.daemon.auth.controller_token}
+        cookie = await self.pair("observer")
+
+        proj = (await self.request("POST", "/api/projects",
+                                   {"name": "Repo", "root_path": str(repo), "default_harness": "shell"},
+                                   201, **controller))["project"]
+
+        # Settings: observer can GET, cannot PATCH; controller can PATCH non-secret fields only.
+        initial = await self.request("GET", "/api/settings", Cookie=cookie)
+        self.assertEqual(initial["schema"], 1)
+        self.assertEqual(initial["effective"]["forgejo_provider"], "auto")
+        await self.request("PATCH", "/api/settings", {"forgejo_provider": "gitea"},
+                           403, Cookie=cookie, Origin=self.origin)
+        await self.request("PATCH", "/api/settings", {"api_token": "secret"}, 400, **controller)
+        updated = await self.request("PATCH", "/api/settings",
+                                     {"forgejo_provider": "gitea", "default_harness": "codex"},
+                                     200, **controller)
+        self.assertEqual(updated["effective"]["forgejo_provider"], "gitea")
+        self.assertEqual(updated["effective"]["default_harness"], "codex")
+
+        # Read-only Git remotes: strips URL credentials.
+        remotes = await self.request("GET", f"/api/projects/{proj['id']}/git-remotes", Cookie=cookie)
+        self.assertEqual(remotes["branch"], "main")
+        self.assertEqual(len(remotes["remotes"]), 1)
+        self.assertNotIn("pass", remotes["remotes"][0]["fetch_url"])
+
+        # Scoped file browser & preview: blocks traversal and sensitive files, redacts assignments.
+        listing = await self.request("GET", f"/api/projects/{proj['id']}/files", Cookie=cookie)
+        self.assertEqual([e["name"] for e in listing["entries"]], ["hello.txt"])
+        preview = await self.request("GET", f"/api/projects/{proj['id']}/file-preview?path=hello.txt",
+                                     Cookie=cookie)
+        self.assertFalse(preview["binary"])
+        self.assertIn("[redacted]", preview["content"])
+        self.assertNotIn("supersecret", preview["content"])
+        await self.request("GET", f"/api/projects/{proj['id']}/file-preview?path=.env", status=403, Cookie=cookie)
+        await self.request("GET", f"/api/projects/{proj['id']}/file-preview?path=../outside", status=400, Cookie=cookie)
+
+    async def test_wave14_1_settings_consumers_live_refresh(self):
+        settings_mod = orbitd.sibling("orbit_settings")
+        settings_dir = self.root / "live-cfg"
+        settings_dir.mkdir(mode=0o700)
+        settings_path = settings_dir / "settings.json"
+        env_overrides = {}
+
+        class ScopedSettings:
+            @staticmethod
+            def resolve_effective_settings():
+                return settings_mod.resolve_effective_settings(path=settings_path, env=env_overrides)
+
+            @staticmethod
+            def update_settings(patch):
+                return settings_mod.update_settings(patch, path=settings_path)
+
+        await self.start(settings=ScopedSettings())
+        # Prime cached clients before saving settings.
+        self.assertEqual(self.daemon._forgejo_service().base_url, "")
+        self.assertEqual(self.daemon._lan_viewer_service().base_url, "http://127.0.0.1:8080")
+
+        updated = await self.request("PATCH", "/api/settings", {
+            "forgejo_url": "http://192.168.1.20:3000",
+            "forgejo_repos": ["org/repo"],
+            "forgejo_provider": "gitea",
+            "lan_viewer_url": "http://192.168.1.20:8080",
+            "default_harness": "codex",
+            "default_codex_profile": "fast",
+        }, 200)
+        self.assertEqual(updated["effective"]["forgejo_provider"], "gitea")
+        # Both cached clients were invalidated and rebuilt from saved settings.
+        fj = self.daemon._forgejo_service()
+        self.assertEqual(fj.base_url, "http://192.168.1.20:3000")
+        self.assertEqual(fj.repos, ("org/repo",))
+        self.assertEqual(fj.provider, "gitea")
+        lv = self.daemon._lan_viewer_service()
+        self.assertEqual(lv.base_url, "http://192.168.1.20:8080")
+
+        # Env override wins without modifying saved values.
+        env_overrides["ORBIT_FORGEJO_PROVIDER"] = "forgejo"
+        self.daemon._forgejo = None
+        self.assertEqual(self.daemon._forgejo_service().provider, "forgejo")
+        env_overrides.clear()
+
+        # New project defaults harness from saved settings when omitted.
+        proj = (await self.request("POST", "/api/projects",
+                                   {"name": "Saved", "root_path": str(self.root)}, 201))["project"]
+        self.assertEqual(proj["default_harness"], "codex")
+
+        # Codex spawn picks up saved default_codex_profile when omitted.
+        with patch.object(orbitd.harnesses, "resolve_executable", return_value=sys.executable):
+            spawned = await self.request("POST", "/api/sessions",
+                                         {"project_id": proj["id"], "harness": "codex"}, 201)
+        self.assertEqual(spawned["session"]["harness"], "codex")
+        argv = self.backend.spawns[spawned["session"]["id"]][0]
+        self.assertIn("-p", argv)
+        self.assertIn("fast", argv)
 
     async def test_isolated_cli_and_signals(self):
         for sig in (signal.SIGINT, signal.SIGTERM):

@@ -17,13 +17,26 @@ from unittest.mock import Mock, patch
 import orbit_hub as hub
 
 
-PROFILE = {"name": "dev", "url": "http://127.0.0.1:14780", "ssh_host": "user@192.168.1.20",
+PROFILE = {"name": "dev", "url": "http://127.0.0.1:14780", "ssh_host": "user@dev",
            "notes": "Shared workers"}
 HEALTH = {"version": "0.15.0", "bind_mode": "loopback", "auth_required": True,
           "active_sessions": 16, "uptime_seconds": 90, "harnesses": {"codex": "/bin/codex", "agy": None}}
 PRIVATE = "fictional-sensitive-value"
 HEX = "aB12" * 16
 EMPTY = {"schema": 1, "execution_enabled": False, "sources": {}}
+QUEUE = {"schema": 1, "kind": "operator_queue", "items": [
+    {"id": "A1", "title": "Review <draft>", "status": "READY_FOR_YOU",
+     "note": "Check the changes", "owner": "Editor"},
+    {"id": "A2", "title": "Build", "status": "IN_PROGRESS", "summary": "Running", "source": "CI"},
+    {"id": "A3", "title": "Approval", "status": "WAITING_EXTERNAL"},
+    {"id": "A4", "title": "Release", "status": "HOLD"},
+    {"id": "A5", "title": "Archive", "status": "DONE"},
+]}
+TELEMETRY = {"schema": 1, "kind": "telemetry", "title": "Daily budget", "metrics": [
+    {"label": "Used", "value": 0, "limit": 100, "unit": "credits", "status": "OK"},
+    {"label": "Retries", "value": 3, "limit": 0, "tone": "warning"},
+]}
+NODE = shutil.which("node")
 
 
 class TempCase(unittest.TestCase):
@@ -100,7 +113,7 @@ class IdentityTests(TempCase):
             "shared_servers": None,
             "features": ["capabilities", "shared_servers", "fleet", "portable", "remotes",
                          "search", "log", "timeline", "doctor", "batch", "worktrees", "forgejo",
-                         "lan_viewer"],
+                         "lan_viewer", "settings", "git_remotes", "files"],
         })
         caps["features"].clear()
         self.assertTrue(hub.build_capabilities(**args)["features"])
@@ -110,6 +123,113 @@ class IdentityTests(TempCase):
         self.assertTrue(custom["shared_servers"]["codex"]["running"])
         self.assert_redacted(custom)
         self.assertEqual(shared["codex"]["token"], PRIVATE)
+
+
+class SnapshotPublisherTests(TempCase):
+    def test_private_redacted_snapshot_round_trip(self):
+        directory = self.root / "new" / "sources"
+        data = {"state": "up", "rows": ({"token": PRIVATE, "detail": "hash " + HEX},)}
+        stem = "Q._-" + "x" * 60
+        path = hub.write_snapshot_atomic(str(directory), stem, data)
+        self.assertEqual(path, directory / (stem + ".json"))
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        expected = {"schema": 1, "state": "up",
+                    "rows": [{"token": "[redacted]", "detail": "hash [redacted]"}]}
+        self.assertEqual(json.loads(path.read_bytes()), expected)
+        self.assertEqual(hub.load_snapshot_dir(directory), {**EMPTY, "sources": {stem: expected}})
+        self.assertNotIn("schema", data)
+        self.assertEqual(data["rows"][0]["token"], PRIVATE)
+
+    def test_replacement_is_synced_and_atomic_for_readers(self):
+        path = hub.write_snapshot_atomic(self.root, "queue", QUEUE)
+        replace = os.replace
+        fsync = os.fsync
+
+        def check_sync(fd):
+            self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode), 0o600)
+            self.assertGreater(os.fstat(fd).st_size, 0)
+            fsync(fd)
+
+        def check_replace(src, dst, *, src_dir_fd, dst_dir_fd):
+            sync.assert_called_once()
+            self.assertTrue(os.path.samestat(os.fstat(src_dir_fd), self.root.stat()))
+            self.assertEqual(src_dir_fd, dst_dir_fd)
+            self.assertEqual(dst, path.name)
+            self.assertEqual(json.loads((self.root / src).read_bytes()), TELEMETRY)
+            self.assertEqual(hub.load_snapshot_dir(self.root)["sources"], {"queue": QUEUE})
+            replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        with patch.object(os, "fsync", side_effect=check_sync) as sync, \
+                patch.object(os, "replace", side_effect=check_replace) as swap, \
+                patch.object(os, "fchmod", wraps=os.fchmod) as chmod:
+            self.assertEqual(hub.write_snapshot_atomic(self.root, "queue", TELEMETRY), path)
+        swap.assert_called_once()
+        chmod.assert_called_once_with(sync.call_args.args[0], 0o600)
+        self.assertEqual(json.loads(path.read_bytes()), TELEMETRY)
+        self.assertEqual(list(self.root.iterdir()), [path])
+
+    def test_failed_publication_preserves_previous_snapshot_and_cleans_up(self):
+        path = hub.write_snapshot_atomic(self.root, "queue", QUEUE)
+        for operation in ("fchmod", "fsync", "replace"):
+            with self.subTest(operation=operation), patch.object(os, operation, side_effect=OSError):
+                with self.assertRaises(OSError):
+                    hub.write_snapshot_atomic(self.root, "queue", TELEMETRY)
+                self.assertEqual(json.loads(path.read_bytes()), QUEUE)
+                self.assertEqual(list(self.root.iterdir()), [path])
+
+    def test_size_limit_is_in_bytes_after_redaction(self):
+        payload = {"title": "", "password": "x" * hub.MAX_RESPONSE_BYTES}
+        path = hub.write_snapshot_atomic(self.root, "1", payload)
+        remaining = hub.MAX_RESPONSE_BYTES - path.stat().st_size
+        payload["title"] = "é" * (remaining // 2) + "!" * (remaining % 2)
+        hub.write_snapshot_atomic(self.root, "1", payload)
+        original = path.read_bytes()
+        self.assertEqual(len(original), hub.MAX_RESPONSE_BYTES)
+        self.assertEqual(hub.load_snapshot_dir(self.root)["sources"]["1"]["title"], payload["title"])
+        payload["title"] += "!"
+        with self.assertRaisesRegex(ValueError, "size"):
+            hub.write_snapshot_atomic(self.root, "1", payload)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(self.root.iterdir()), [path])
+
+    def test_invalid_stems_and_payloads(self):
+        directory = self.root / "snapshots"
+        for name in ("", ".", "..", ".a", "-b", "_c", "a/b", "../x", "a\\b", "a b", "é",
+                     "a\n", "x" * 65, None):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                hub.write_snapshot_atomic(directory, name, QUEUE)
+        for payload in (None, [], {"schema": True}, {"schema": "1"}, {"schema": 2}, {"x": float("nan")}):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                hub.write_snapshot_atomic(directory, "valid", payload)
+        self.assertFalse(directory.exists())
+
+    def test_unsafe_directories_and_targets(self):
+        directory = self.root / "sources"
+        directory.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(directory, target_is_directory=True)
+        outside = self.root / "outside"
+        outside.write_text("unchanged")
+        (directory / "link.json").symlink_to(outside)
+        (directory / "dangling.json").symlink_to(self.root / "missing")
+        (directory / "nested.json").mkdir()
+        os.mkfifo(directory / "pipe.json")
+        for parent, stem in ((alias, "test"), (alias / "child", "test"), (directory, "link"),
+                             (directory, "dangling"), (directory, "nested"), (directory, "pipe")):
+            with self.subTest(parent=parent, stem=stem), self.assertRaises(PermissionError):
+                hub.write_snapshot_atomic(parent, stem, QUEUE)
+        self.assertFalse((directory / "child").exists())
+        self.assertTrue((directory / "link.json").is_symlink())
+        self.assertTrue((directory / "dangling.json").is_symlink())
+        self.assertEqual(outside.read_text(), "unchanged")
+        directory.chmod(0o770)
+        with self.assertRaises(PermissionError):
+            hub.write_snapshot_atomic(directory, "test", QUEUE)
+        self.assertFalse((directory / "test.json").exists())
+        directory.chmod(0o755)
+        hub.write_snapshot_atomic(directory, "test", QUEUE)
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
 
 
 class FleetTests(TempCase):
@@ -132,7 +252,7 @@ class FleetTests(TempCase):
         fetch = Mock()
         for url in ("http://8.8.8.8", "http://172.32.0.1", "http://example.org", "file:///tmp",
                     "http://localhost/" + HEX, "http://user:" + PRIVATE + "@localhost",
-                    "http://192.168.1.20/?token=" + PRIVATE, None):
+                    "http://localhost/?token=" + PRIVATE, None):
             with self.subTest(url=url):
                 row = hub.probe_daemon(dict(PROFILE, url=url), fetcher=fetch)
                 self.assertFalse(row["reachable"])
@@ -192,13 +312,13 @@ class FleetTests(TempCase):
         self.assert_redacted(status)
 
     def test_parallel_poll_preserves_order_and_totals(self):
-        profiles = [{"name": f"p{i}", "url": f"http://192.168.1.20:{4780 + i}"} for i in range(8)]
+        profiles = [{"name": f"p{i}", "url": f"http://localhost:{4780 + i}"} for i in range(8)]
         started = threading.Barrier(8, timeout=5)
 
         def fetch(url, timeout):
             self.assertEqual(timeout, 2)
             started.wait()
-            if url == "http://192.168.1.20:4781/api/health":
+            if url == "http://localhost:4781/api/health":
                 raise TimeoutError(PRIVATE)
             return 200, json.dumps(dict(HEALTH, active_sessions=2))
 
@@ -214,7 +334,7 @@ class FleetTests(TempCase):
         self.assert_redacted(result)
 
     def test_lan_viewer_and_snapshot_precedence(self):
-        base = "http://192.168.1.20:8080"
+        base = "http://localhost:8080"
         body = {"sources": {"host": {"state": "ready", "cookie": PRIVATE, "details": HEX}}}
         fetch = Mock(return_value=body)
         opts = {"lan_viewer_url": base, "lan_fetcher": fetch, "timeout": 2.5}
@@ -232,6 +352,89 @@ class FleetTests(TempCase):
         failed = hub.aggregate_fleet([], **opts)
         self.assertFalse(failed["lan_status"]["reachable"])
         self.assert_redacted(failed)
+
+
+class DashboardTests(unittest.TestCase):
+    def test_queue_filters_and_telemetry_rendering(self):
+        if not NODE:
+            self.skipTest("Node.js is unavailable")
+        fixtures = (hub._HUB_HTML, QUEUE, TELEMETRY)
+        script = "const [html, queue, budget] = " + json.dumps(fixtures) + ";\n" + """
+            const assert = require("node:assert/strict");
+            function element(tag) {
+              return {
+                tag, children: [], dataset: {}, textContent: "",
+                append(...items) { this.children.push(...items); },
+                replaceChildren() { this.children = []; },
+                get childElementCount() { return this.children.length; },
+                setAttribute(key, value) { this[key] = value; },
+                addEventListener(key, callback) { this[key] = callback; }
+              };
+            }
+            const elements = new Map();
+            const document = {
+              createElement: element,
+              getElementById(id) {
+                assert.ok(html.includes('id="' + id + '"'), id);
+                if (!elements.has(id)) elements.set(id, element("div"));
+                return elements.get(id);
+              }
+            };
+            const fetch = () => new Promise(() => {});
+            const setInterval = () => {};
+        """ + hub._HUB_JS + """
+            const all = el => [el, ...el.children.flatMap(all)];
+            const text = id => all(byId(id)).map(el => el.textContent).join("");
+            const visible = () => byId("queue-items").children.filter(row => !row.hidden)
+              .map(row => row.children[0].children[0].textContent);
+            const filters = byId("queue-filters").children;
+            assert.deepEqual(filters.map(el => el.textContent), ["All", "Ready", "In progress", "Waiting", "Done"]);
+            showStatus({schema: 1, sources: {actions: queue, budget, legacy: {state: "up", updated_at: 123}}});
+            assert.equal(byId("queue").hidden, false);
+            assert.equal(byId("telemetry").hidden, false);
+            assert.equal(byId("count").textContent, 3);
+            assert.ok(text("sources").includes("legacyupUpdated 123"));
+            assert.equal(filters[0]["aria-pressed"], "true");
+            assert.deepEqual(visible(), queue.items.map(item => item.title));
+            for (const label of ["A1", "Editor", "Check the changes", "Running", "CI", "On hold"])
+              assert.ok(text("queue-items").includes(label), label);
+            assert.ok(text("metrics").includes("Daily budgetUsedOK0 / 100 credits"));
+            assert.ok(text("metrics").includes("Retrieswarning3 / 0"));
+            const badges = all(byId("metrics")).filter(el => el.className?.startsWith("badge"));
+            assert.deepEqual(badges.map(el => el.className), ["badge online", "badge waiting"]);
+            for (const [index, titles] of [[1, ["Review <draft>"]], [2, ["Build"]], [4, ["Archive"]],
+                                            [3, ["Approval", "Release"]]]) {
+              filters[index].click();
+              assert.deepEqual(visible(), titles);
+              assert.equal(filters[index]["aria-pressed"], "true");
+              assert.equal(filters[0]["aria-pressed"], "false");
+            }
+
+            // Refresh via a LAN viewer, keeping the filter and replacing old rows.
+            const metric = {label: "Quota", value: 2, tone: "arbitrary class", status: "<img>"};
+            showStatus({hosts: [{name: "dev", state: "ok"}], venues: [
+              {name: "jobs", state: "unknown", details: {...queue, items: [null, {}, queue.items[0]]}},
+              {name: "usage", state: "ok", details: {...budget, metrics: [null, {}, metric]}}
+            ]});
+            assert.deepEqual(visible(), []);
+            assert.equal(byId("queue-empty").hidden, false);
+            filters[0].click();
+            assert.deepEqual(visible(), ["Review <draft>"]);
+            assert.ok(text("metrics").includes("Quota<img>2"));
+            assert.ok(!all(byId("metrics")).some(el => el.tag === "img" || el.className?.includes("arbitrary")));
+            assert.ok(text("sources").includes("devokjobsAction queueusageok"));
+            for (const status of [null, {sources: {legacy: {state: "up"}}},
+                                  {schema: 2, sources: {jobs: queue, usage: budget}},
+                                  {sources: {jobs: {...queue, schema: 2}, usage: {...budget, metrics: {}}}}]) {
+              showStatus(status);
+              assert.equal(byId("queue").hidden, true);
+              assert.equal(byId("telemetry").hidden, true);
+              assert.equal(text("queue-items") + text("metrics"), "");
+            }
+        """
+        result = subprocess.run([NODE, "--input-type=commonjs"], input=script,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -296,7 +499,9 @@ class ServerTests(TempCase):
     def test_static_asset_safety(self):
         for asset in (hub._HUB_HTML, hub._HUB_CSS, hub._HUB_JS):
             self.assertNotRegex(asset, r"(?i)innerHTML|outerHTML|insertAdjacentHTML|"
-                                r"document\s*\.\s*write|@import|(?:https?|wss?)://|//[a-z0-9_.\[-]")
+                                r"document\s*\.\s*write(?:ln)?|createContextualFragment|"
+                                r"@import|(?:https?|wss?)://|//[a-z0-9_.\[-]")
+        self.assertNotRegex(hub._HUB_HTML, r"(?i)\son\w+\s*=")
 
     def test_embedded_assets_and_get_only(self):
         self.start()
@@ -305,9 +510,12 @@ class ServerTests(TempCase):
         js = self.request("/hub.js")
         self.assertIn('href="/hub.css"', html)
         self.assertIn('src="/hub.js"', html)
+        self.assertIn("<h2>Action queue</h2>", html)
+        self.assertIn("<h2>Telemetry</h2>", html)
         self.assertIn("color-scheme: dark", css)
         for text in ("/fleet.json", "/status.json", "?refresh=1", "createElement",
-                     "textContent", "setInterval", "10000"):
+                     "textContent", "setInterval", "10000", "operator_queue", "telemetry",
+                     "READY_FOR_YOU", "IN_PROGRESS", "WAITING_EXTERNAL", "HOLD", "DONE"):
             self.assertIn(text, js)
         self.assertEqual((html, css, js), (hub._HUB_HTML, hub._HUB_CSS, hub._HUB_JS))
         for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD", "TRACE", "OTHER"):
@@ -338,6 +546,37 @@ class ServerTests(TempCase):
         self.remotes.chmod(0o600)
         self.assert_redacted(self.request("/fleet.json?refresh=1", expected=503))
         self.assertEqual(self.request("/status.json"), expected)
+
+    def test_dashboard_sources_round_trip_alongside_legacy_snapshots(self):
+        snapshots = self.root / "snapshots"
+        hub.write_snapshot_atomic(snapshots, "actions", dict(QUEUE, password=PRIVATE))
+        hub.write_snapshot_atomic(snapshots, "budget", TELEMETRY)
+        (snapshots / "legacy.json").write_text('{"state":"ok","updated_at":123}')
+        self.start(snapshot_dir=snapshots, cache_ttl=60)
+        expected = {**EMPTY, "sources": {
+            "actions": dict(QUEUE, password="[redacted]"), "budget": TELEMETRY,
+            "legacy": {"state": "ok", "updated_at": 123},
+        }}
+        self.assertEqual(self.request("/status.json"), expected)
+        self.assertEqual(self.request("/fleet.json")["lan_status"], expected)
+        hub.write_snapshot_atomic(snapshots, "actions", dict(QUEUE, items=[]))
+        self.assertEqual(self.request("/status.json")["sources"]["actions"]["items"], [])
+        self.assertEqual(self.request("/fleet.json")["lan_status"], expected)
+        self.assertEqual(self.request("/fleet.json?refresh=1")["lan_status"], self.request("/status.json"))
+        self.request("/status.json", method="POST", expected=405)
+
+    def test_viewer_keeps_dashboard_sources_in_venue_details(self):
+        upstream, url = self.upstream()
+        upstream.replies["/status.json"] = (200, json.dumps({
+            **EMPTY, "sources": {"actions": QUEUE, "budget": dict(TELEMETRY, cookie=PRIVATE)},
+        }).encode())
+        self.start(lan_viewer_url=url)
+        status = self.request("/status.json")
+        self.assertEqual({v["name"]: v["details"] for v in status["venues"]}, {
+            "actions": QUEUE, "budget": dict(TELEMETRY, cookie="[redacted]"),
+        })
+        self.assertEqual(self.request("/fleet.json")["lan_status"], status)
+        self.assert_redacted(status)
 
     def test_real_probe_no_redirect_no_proxy_and_size_limit(self):
         server, url = self.upstream()

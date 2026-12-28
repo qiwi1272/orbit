@@ -44,7 +44,7 @@ button.stop:hover:not(:disabled), button.danger:hover:not(:disabled) { backgroun
 .delete-session:hover:not(:disabled), .delete-group:hover:not(:disabled) { background: #452d31; color: var(--coral); }
 .chat-item, .group-item { display: flex; align-items: center; gap: 2px; }
 .chat-item .nav-row, .group-item .nav-row { flex: 1; min-width: 0; }
-.context-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.context-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: 100%; }
 button:focus-visible, input:focus-visible, pre:focus-visible, textarea:focus-visible, select:focus-visible {
   outline: 2px solid var(--mint); outline-offset: 2px;
 }
@@ -128,7 +128,7 @@ main, #workspace, #stage, #projects, .screen, .primary-pane .pane { flex: 1; }
 #connection::before { margin-right: 9px; }
 
 /* Window toolbar */
-#toolbar { padding: 0 20px; gap: 14px; }
+#toolbar { padding: 8px 20px; gap: 14px; flex-wrap: wrap; height: auto; min-height: var(--bar); }
 #switch, #lan-status, #forgejo, #account, #views { background: var(--panel); border: 1px solid var(--line); }
 #switch { color: var(--muted); min-width: 185px; padding-block: 7px; }
 #switch:hover, #lan-status:hover, #forgejo:hover, #account:hover { border-color: #48637a; }
@@ -142,14 +142,15 @@ main, #workspace, #stage, #projects, .screen, .primary-pane .pane { flex: 1; }
 #account span { max-width: 145px; }
 #lan-status svg, #forgejo svg, #account svg, #account b, #host svg { color: var(--mint); }
 #account b { font: 12px var(--mono); }
-#host { background: transparent; padding-inline: 4px; color: var(--muted); }
+#host { background: transparent; padding-inline: 4px; color: var(--muted); max-width: 100%; }
+#host span { overflow: hidden; text-overflow: ellipsis; }
 #observer, #notice { padding: 9px 20px; font-size: 13px; overflow-wrap: anywhere; }
 #observer { color: var(--gold); background: #392f21; text-align: center; }
 #notice { justify-content: space-between; background: var(--panel); }
 #notice.error { background: #38242b; }
 #workspace { padding: 0 20px 20px; }
-#context { justify-content: space-between; min-height: 66px; flex: none; }
-.path { min-width: 0; font-size: 15px; gap: 11px; color: var(--muted); }
+#context { justify-content: space-between; min-height: 66px; flex: none; flex-wrap: wrap; padding-block: 8px; }
+.path { flex: 1 1 10rem; min-width: 0; font-size: 15px; gap: 11px; color: var(--muted); }
 .path strong { color: var(--text); font-size: 16px; }
 .path svg { width: 18px; height: 18px; }
 .slash { color: #667f99; }
@@ -362,7 +363,6 @@ dialog form button { padding: 11px 16px; }
   .board { height: 255px; }
 }
 @media (max-width: 610px) {
-  #toolbar { flex-wrap: wrap; height: auto; padding-block: 8px; }
   #views { order: 1; width: 100%; }
   #views span { display: inline; }
   #views button { padding-inline: 3px; flex: 1 0 auto; font-size: 11px; gap: 5px; }

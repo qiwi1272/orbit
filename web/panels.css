@@ -50,7 +50,29 @@
 .orbit-panel summary { cursor: pointer; width: fit-content; font-weight: 600; }
 .orbit-panel summary:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
 .orbit-panel .panel-details:empty { display: none; }
+.orbit-panel .panel-git-form {
+  display: flex; flex-wrap: wrap; align-items: end; gap: 9px;
+  border-block: 1px solid var(--line); padding-block: 12px;
+}
+.orbit-panel .panel-git-form label {
+  display: grid; gap: 5px; min-width: 0; flex: 1 1 12rem; color: var(--muted);
+}
+.orbit-panel .panel-git-form :is(input, select) {
+  width: 100%; padding: 7px 9px; color: var(--text); font-family: var(--mono);
+}
+.orbit-panel .panel-git-form button { min-height: 36px; }
+.orbit-panel .panel-remotes li {
+  display: grid; grid-template-columns: minmax(0, 1fr); margin: 0;
+  border-top: 1px solid var(--line); padding-block: 9px;
+}
+.orbit-panel .panel-remotes li:last-child { padding-bottom: 0; }
+.orbit-panel .panel-remotes dl {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 10px; margin: 0;
+}
+.orbit-panel .panel-remotes dt { color: var(--muted); }
+.orbit-panel .panel-remotes dd { margin: 0; }
 @container (min-width: 44rem) {
+  .orbit-panel .panel-remotes li { grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); }
   .orbit-panel .panel-worktree { grid-template-columns: minmax(0, 1fr) auto; column-gap: 20px; }
   .orbit-panel .panel-worktree h3 { margin-right: 4px; }
   .orbit-panel .panel-actions { grid-column: 2; grid-row: 1 / 3; }

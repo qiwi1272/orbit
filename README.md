@@ -1,4 +1,4 @@
-# Orbit 0.15.1
+# Orbit 0.16.0
 
 Run local terminals, Codex and Antigravity CLI sessions side by side in
 your browser. Give workers separate Git checkouts, review their changes
@@ -61,6 +61,9 @@ at **Default** and choose a named **Codex profile** (`-p`) if needed.
 | I want to… | Start here |
 | --- | --- |
 | Review a worker's changes | [Worktrees and patch previews](docs/guide.md#review-a-worker-change) |
+| Read a file in the right checkout | [Read-only file browser](docs/guide.md#browse-files) for projects and worktrees |
+| Compare commits with a tracking branch | [Offline Git remotes](docs/guide.md#compare-git-remotes) and up to ten unpushed commits |
+| Set defaults and save daemon profiles | Host badge → [Settings & Remotes](docs/guide.md#daemon-settings) |
 | Catch up after a break | [Timeline, logs and handoffs](docs/guide.md#follow-the-work) |
 | Check a group from a terminal | [Coordination CLI](docs/guide.md#coordination-cli) |
 | Move project records and board history | [Portable backup and restore](docs/guide.md#portable-backup-and-restore) with `schema: 1` JSON and an import preview |
@@ -70,21 +73,21 @@ from a checkout or daemon bundle. The [`skills/orbit/` guide](skills/orbit/SKILL
 starts with `orbit-ctl context` to check the host and role. After an
 update, refresh the kit with `orbit-ctl install-kit`.
 
-[Forgejo monitoring](docs/guide.md#read-only-panels) is read-only and
-opt-in. Set `ORBIT_FORGEJO_URL` and `ORBIT_FORGEJO_REPOS` on the daemon
-host. Set `ORBIT_MULLVAD_EXCLUDE=1` only if you want Forgejo requests
-to bypass Mullvad on a private network.
+For optional [Forgejo or Gitea monitoring](docs/guide.md#read-only-panels),
+set the server and repositories in **Settings & Remotes**. The daemon's
+`ORBIT_FORGEJO_URL` and `ORBIT_FORGEJO_REPOS` override saved values.
+The panel reads commits, CI checks and open pull requests.
 
 ## Choose where to run Orbit
 
-The quick start uses just the daemon. Orbit 0.15.1 provides four
+The quick start uses just the daemon. Orbit 0.16.0 provides four
 [independent runtime bundles](docs/runtimes.md).
 
 | Runtime | Start with | What it does |
 | --- | --- | --- |
 | `daemon` | `python3 -I orbitd.py` | Runs sessions on the project host and serves its own Workspace on port 4780. |
 | `workspace` | `python3 -I orbit_workspace.py` | Serves a standalone Workspace on port 4790. Use the **Host Switcher** to choose among daemons. |
-| `hub` | `python3 -I orbit_hub.py` | Serves a [read-only Fleet Hub](docs/fleet-hub.md) on port 8080 for monitoring hosts and session counts. |
+| `hub` | `python3 -I orbit_hub.py` | Serves a read-only [Fleet Hub](docs/fleet-hub.md) on port 8080 with host status, session counts, [telemetry and action queues](docs/fleet-hub.md#publish-status-snapshots). |
 | `accounts` | `python3 -I orbit.py` | Runs the local Tk panel for account dates and reported quotas. |
 
 All three web listeners default to loopback. To work on a second machine,
@@ -123,18 +126,17 @@ The guide covers [automatic snapshots](docs/guide.md#optional-account-observatio
 
 Back up [your local data](docs/guide.md#storage-and-verification) privately
 while Orbit is closed. If you're upgrading from 0.15.0 or earlier, extract
-0.15.1 into a **fresh directory**. Old `orbit_*.py` files left at the
+0.16.0 into a **fresh directory**. Old `orbit_*.py` files left at the
 top level can shadow the new modules in `orbit_lib/`.
 
 Keep each bundle together, including `web/` and `skills/` for the daemon
 and standalone Workspace. See the
-[0.15.1 release notes](CHANGELOG.md) before upgrading.
+[0.16.0 release notes](CHANGELOG.md) before upgrading.
 
 ## Toward v1
 
-Local worktrees and optional read-only Forgejo summaries are available
-today. Configurable Git remotes and a file manager for folders you choose
-are [planned for v1](docs/roadmap.md). Neither is needed to use Workspace.
+Workspace can inspect local Git remotes and preview files today. The
+[v1 roadmap](docs/roadmap.md) covers publishing commits and changing files.
 
 ## Project
 

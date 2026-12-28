@@ -1,9 +1,9 @@
 # Orbit fleet hub on a small Linux host
 
-Run the read-only dashboard on a dedicated host such as a small Linux SBC or VM
-(1 GiB RAM is plenty), shown here as `hub@192.168.1.21`. Keep
-the repositories, CLI sign-ins, shared server and workers on `dev`
-(`192.168.1.20`). Substitute your own SSH logins and addresses. The hub polls
+Run the read-only dashboard on a dedicated host such as a small Linux SBC or VM.
+The examples use SSH aliases `hub` for that host and `dev` for the host running
+the workers. Keep the repositories, CLI sign-ins and shared server on `dev`.
+Substitute your own SSH aliases and verify each host key. The hub polls
 public health and optional status data. It has no login screen. Keep it on
 loopback and use SSH from trusted devices.
 
@@ -38,23 +38,22 @@ host. The hub needs only the standard library and these files.
 
 ```sh
 python3 -I orbit_runtimes.py export --runtime hub --dest /tmp/orbit-hub-bundle
-ssh hub@192.168.1.21 'python3 --version && install -d -m 700 ~/orbit-hub'
-scp -rp /tmp/orbit-hub-bundle/. hub@192.168.1.21:orbit-hub/
-ssh hub@192.168.1.21 'python3 -I -B ~/orbit-hub/orbit_hub.py --help'
+ssh hub 'python3 --version && install -d -m 700 ~/orbit-hub'
+scp -rp /tmp/orbit-hub-bundle/. hub:orbit-hub/
+ssh hub 'python3 -I -B ~/orbit-hub/orbit_hub.py --help'
 ```
 
 ## Connect the hub to dev
 
-Use SSH when direct access to `192.168.1.20:4780` or `192.168.1.20:8080` is
-filtered or the services listen only on dev's loopback. Leave the firewall
-rules in place. On the hub host, replace `user` with your dev login and keep this
-command running. The second forward assumes a LAN viewer on dev's loopback.
-Omit that forward if using local snapshots.
+Forward dev's loopback services over SSH. Leave the firewall rules in place.
+On the hub host, keep this command running. The second forward assumes a
+LAN viewer on dev's loopback. Omit that forward and its `curl` check if
+using [local snapshots](#publish-status-snapshots).
 
 ```sh
 ssh -N -o ExitOnForwardFailure=yes \
   -L 127.0.0.1:14780:127.0.0.1:4780 \
-  -L 127.0.0.1:18080:127.0.0.1:8080 -- user@192.168.1.20
+  -L 127.0.0.1:18080:127.0.0.1:8080 -- dev
 ```
 
 In a second hub terminal check each destination. The separate port
@@ -121,6 +120,76 @@ separately. After reboot or an SSH disconnect, reestablish the forwards
 and repeat the destination checks before troubleshooting the hub.
 
 On your desktop, run
-`ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:28080:127.0.0.1:8080 -- hub@192.168.1.21`.
+`ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:28080:127.0.0.1:8080 -- hub`.
 Open `http://127.0.0.1:28080/`. The dashboard polls every 10 seconds.
 Use **Refresh** to bypass the five-second fleet cache.
+
+## Publish status snapshots
+
+With `--snapshot-dir`, `GET /status.json` returns a `schema: 1` object
+with `execution_enabled: false` and a `sources` map. Each source is the
+contents of one file, keyed by its filename without `.json`. For example,
+`operator_queue.json` and `telemetry.json` can produce this response.
+
+```json
+{
+  "schema": 1,
+  "execution_enabled": false,
+  "sources": {
+    "operator_queue": {
+      "schema": 1,
+      "kind": "operator_queue",
+      "items": [
+        {"id": "R1", "title": "Review the patch", "status": "READY_FOR_YOU"}
+      ]
+    },
+    "telemetry": {
+      "schema": 1,
+      "kind": "telemetry",
+      "title": "Worker capacity",
+      "metrics": [
+        {"label": "Active", "value": 3, "limit": 8, "unit": "workers", "status": "OK"}
+      ]
+    }
+  }
+}
+```
+
+The dashboard selects cards by `kind`, so you can name sources after
+different projects. In viewer mode, the Hub reads the same source objects
+from `venues[].details` in the LAN viewer summary.
+
+- **Action queue** uses `sources.operator_queue.items` in this example.
+  Give each item a `title` or `id` and a `status` of `READY_FOR_YOU`,
+  `IN_PROGRESS`, `WAITING_EXTERNAL`, `HOLD` or `DONE`. The **Waiting** filter
+  includes both waiting and held items. Optional `owner` and `note` fields
+  explain who should act and why. Filters only change the display.
+- **Telemetry** uses `sources.telemetry.metrics`. Give each metric a `label`
+  and `value`. Optional `limit`, `unit`, `status` and `tone` fields add context
+  to the reading. The source's `title` labels the group.
+
+To try the example, save the response above as `example-status.json` in the
+hub bundle directory, outside `snapshots/`. Run this from that directory
+as the snapshot owner. Use an empty test directory or choose unused source
+names, since publishing replaces the previous file for each name.
+
+```sh
+python3 -I -B - <<'PY'
+import json
+from pathlib import Path
+import runpy
+
+publish = runpy.run_path("orbit_hub.py")["write_snapshot_atomic"]
+status = json.loads(Path("example-status.json").read_text(encoding="utf-8"))
+for name, source in status["sources"].items():
+    publish("snapshots", name, source)
+PY
+```
+
+`write_snapshot_atomic` redacts the source, enforces the 256 KiB limit
+and writes a `0600` temporary file in the snapshot directory. It flushes
+and syncs the file before calling Python's `os.replace`. Each reader sees
+a complete old or new file. Updates to separate sources are independent.
+Use an owner-only directory without symlinks and keep private data out of
+the input. Check `/status.json` for the new values. The Hub accepts no
+status uploads and never executes queue items.

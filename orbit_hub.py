@@ -63,6 +63,7 @@ MAX_RESPONSE_BYTES = 256 * 1024
 _FEATURES = (
     "capabilities", "shared_servers", "fleet", "portable", "remotes", "search",
     "log", "timeline", "doctor", "batch", "worktrees", "forgejo", "lan_viewer",
+    "settings", "git_remotes", "files",
 )
 _ID_PERMISSIONS = "Use a private 0700 directory and a regular 0600 daemon ID file."
 
@@ -252,6 +253,58 @@ def _empty_status() -> dict:
     return {"schema": SCHEMA_VERSION, "execution_enabled": False, "sources": {}}
 
 
+def write_snapshot_atomic(
+    snapshot_dir: Path | str, name: str, payload: Mapping[str, Any],
+) -> Path:
+    """Publish a redacted schema-1 source as <name>.json for load_snapshot_dir."""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+        raise ValueError("Invalid snapshot name.")
+    if not isinstance(payload, Mapping):
+        raise ValueError("Expected a snapshot object.")
+    snapshot = dict(payload)
+    schema = snapshot.setdefault("schema", SCHEMA_VERSION)
+    if type(schema) is not int or schema != SCHEMA_VERSION:
+        raise ValueError("Unsupported snapshot schema.")
+    # Normalize JSON arrays (including Python tuples) before recursive redaction.
+    clean = orbit_lan_viewer.redact_value(json.loads(json.dumps(snapshot, allow_nan=False)))
+    data = json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise ValueError("Snapshot exceeds size limit.")
+
+    target = Path(snapshot_dir) / (name + ".json")
+    try:
+        with _directory(target.parent, create=True) as directory:
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise PermissionError("Use a snapshot directory writable only by its owner.")
+            try:
+                existing = os.lstat(target.name, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(existing.st_mode):
+                    raise PermissionError("Expected a regular snapshot target without symlinks.")
+
+            # Pin both sides of the rename. Readers ignore the temporary filename.
+            temporary = ".snapshot-" + secrets.token_hex(12)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    os.fchmod(fd, 0o600)
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(fd)
+                os.replace(temporary, target.name, src_dir_fd=directory, dst_dir_fd=directory)
+            except BaseException:
+                os.unlink(temporary, dir_fd=directory)
+                raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PermissionError("Expected a snapshot directory without symlinks.") from None
+        raise
+    return target
+
+
 def load_snapshot_dir(snapshot_dir: Path | str) -> dict[str, Any]:
     status = _empty_status()
     try:
@@ -348,6 +401,16 @@ _HUB_HTML = """<!doctype html>
       <div><dt>Active sessions</dt><dd id="active">—</dd></div>
       <div><dt>LAN sources</dt><dd id="count">—</dd></div>
     </dl>
+    <section id="queue" hidden>
+      <h2>Action queue</h2>
+      <div id="queue-filters" role="group" aria-label="Filter by status"></div>
+      <div id="queue-items" class="grid"></div>
+      <p id="queue-empty" hidden>No actions match this filter.</p>
+    </section>
+    <section id="telemetry" hidden>
+      <h2>Telemetry</h2>
+      <div id="metrics"></div>
+    </section>
     <section><h2>Daemons</h2><div id="daemons" class="grid"></div></section>
     <section><h2>LAN status</h2><div id="sources" class="grid"></div></section>
   </main>
@@ -361,7 +424,7 @@ _HUB_CSS = """
 body { margin: 0; background: #0b1017; color: #edf4fc; font: 1rem/1.5 system-ui, sans-serif; }
 main { width: min(92%, 68rem); margin: 0 auto; padding: 3rem 0; }
 header, .row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
-h1, h2, h3, p, dd { margin: 0; }
+h1, h2, h3, h4, p, dd { margin: 0; }
 h1 { font-size: 2rem; letter-spacing: -.04em; }
 h2 { margin: 2rem 0 .75rem; font-size: 1.15rem; }
 h3 { font-size: 1rem; }
@@ -382,6 +445,20 @@ article p { margin-top: .45rem; }
 .badge { border-radius: .5rem; padding: .18rem .55rem; font-size: .8rem; background: #243246; }
 .online { background: #143833; color: var(--mint); }
 .offline { background: #442831; color: #ffb5b3; }
+.waiting { background: #40321f; color: #ffd38a; }
+.progress { background: #203a58; color: #a3d4ff; }
+#queue-filters { display: flex; flex-wrap: wrap; gap: .45rem; margin-bottom: .85rem; }
+#queue-filters button { padding: .4rem .85rem; border-radius: 2rem; }
+#queue-filters button[aria-pressed="false"] { background: #192635; color: #c4d4e7; }
+#queue-filters button[aria-pressed="false"]:hover { background: #2b4057; }
+#queue-items .badge { flex: none; }
+#queue-items .meta { font-size: .8rem; font-variant-numeric: tabular-nums; }
+#metrics h3 { margin: 1rem 0 .5rem; overflow-wrap: anywhere; }
+.metrics { grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr)); }
+.metrics article { padding: .9rem 1rem; }
+.metrics h4 { font-size: .9rem; font-weight: 500; }
+.reading { font-variant-numeric: tabular-nums; }
+.reading strong { font-size: 1.4rem; color: #edf4fc; }
 @media (max-width: 32rem) {
   dl div { padding: .75rem; }
   dd { font-size: 1.3rem; }
@@ -400,10 +477,11 @@ function node(tag, text, style) {
   return element;
 }
 
-function card(name, label, tone = "") {
+function card(name, label, tone = "", heading = "h3") {
   const panel = node("article", "");
   const row = node("div", "", "row");
-  row.append(node("h3", name), node("span", label, "badge " + tone));
+  row.append(node(heading, name));
+  if (label) row.append(node("span", label, "badge " + tone));
   panel.append(row);
   return panel;
 }
@@ -434,20 +512,125 @@ function showFleet(fleet) {
   }
 }
 
+function scalar(value) {
+  return typeof value === "string" || typeof value === "number" ? String(value) : "";
+}
+
+const queueStates = new Map([
+  ["READY_FOR_YOU", ["Ready", "online"]],
+  ["IN_PROGRESS", ["In progress", "progress"]],
+  ["WAITING_EXTERNAL", ["Waiting", "waiting"]],
+  ["HOLD", ["On hold", "waiting"]],
+  ["DONE", ["Done", ""]]
+]);
+let queueFilter = "All";
+
+function filterQueue(filter) {
+  queueFilter = filter;
+  for (const button of byId("queue-filters").children) {
+    button.setAttribute("aria-pressed", String(button.textContent === filter));
+  }
+  let visible = 0;
+  for (const panel of byId("queue-items").children) {
+    panel.hidden = filter !== "All" && panel.dataset.filter !== filter;
+    if (!panel.hidden) visible++;
+  }
+  byId("queue-empty").hidden = visible > 0;
+}
+
+for (const label of ["All", "Ready", "In progress", "Waiting", "Done"]) {
+  const button = node("button", label);
+  button.type = "button";
+  button.addEventListener("click", () => filterQueue(label));
+  byId("queue-filters").append(button);
+}
+
+function appendQueue(name, items) {
+  byId("queue").hidden = false;
+  for (const item of items) {
+    const state = queueStates.get(item?.status);
+    if (!state) continue;
+    const [label, tone] = state;
+    const id = scalar(item.id);
+    const title = scalar(item.title);
+    if (!title && !id) continue;
+    const panel = card(title || id, label, tone);
+    panel.dataset.filter = item.status === "HOLD" ? "Waiting" : label;
+    const note = scalar(item.note) || scalar(item.summary);
+    if (note) panel.append(node("p", note));
+    const owner = scalar(item.owner) || scalar(item.source) || name;
+    panel.append(node("p", [title && id, owner].filter(Boolean).join(" · "), "meta"));
+    byId("queue-items").append(panel);
+  }
+}
+
+function metricTone(value) {
+  const tone = value.toLowerCase();
+  if (["ok", "good", "healthy", "success"].includes(tone)) return "online";
+  if (["warn", "warning"].includes(tone)) return "waiting";
+  if (["error", "bad", "critical", "danger", "over"].includes(tone)) return "offline";
+  return "";
+}
+
+function appendTelemetry(name, source) {
+  const grid = node("div", "", "grid metrics");
+  for (const metric of source.metrics) {
+    const label = scalar(metric?.label);
+    if (!label) continue;
+    const status = scalar(metric.status);
+    const tone = scalar(metric.tone);
+    const panel = card(label, status || tone, metricTone(tone || status), "h4");
+    const reading = node("p", "", "reading");
+    reading.append(node("strong", scalar(metric.value) || "—"));
+    const limit = scalar(metric.limit);
+    const unit = scalar(metric.unit);
+    if (limit) reading.append(node("span", " / " + limit));
+    if (unit) reading.append(node("span", " " + unit));
+    panel.append(reading);
+    grid.append(panel);
+  }
+  if (grid.childElementCount) byId("metrics").append(node("h3", scalar(source.title) || name), grid);
+}
+
+function appendSourceDetails(name, source) {
+  if (!source || (source.schema !== undefined && source.schema !== 1)) return "";
+  if (source.kind === "operator_queue" && Array.isArray(source.items)) {
+    appendQueue(name, source.items);
+    return "Action queue";
+  }
+  if (source.kind === "telemetry" && Array.isArray(source.metrics)) {
+    appendTelemetry(name, source);
+    return "Telemetry";
+  }
+  return "";
+}
+
 function showStatus(status) {
   const list = byId("sources");
   list.replaceChildren();
+  byId("queue").hidden = true;
+  byId("queue-items").replaceChildren();
+  byId("metrics").replaceChildren();
   const failed = !status || status.reachable === false;
   if (!failed) {
+    const supported = status.schema === undefined || status.schema === 1;
     for (const group of ["sources", "hosts", "venues"]) {
       for (const [key, source] of Object.entries(status[group] || {})) {
+        if (source == null) continue;
         const name = group === "sources" ? key : source.name;
-        const panel = card(name, source.state || source.status || "Unknown");
+        // The LAN viewer folds upstream sources into venue details.
+        const data = group === "sources" ? source : group === "venues" ? source.details : null;
+        const kind = supported && appendSourceDetails(name, data);
+        let state = source.state || source.status;
+        if (kind && (!state || state === "unknown")) state = kind;
+        const panel = card(name, state || "Unknown");
         if (source.updated_at != null) panel.append(node("p", "Updated " + source.updated_at));
         list.append(panel);
       }
     }
   }
+  filterQueue(queueFilter);
+  byId("telemetry").hidden = !byId("metrics").childElementCount;
   const count = list.childElementCount;
   byId("count").textContent = failed ? "—" : count;
   if (!count) list.append(node("p", failed ? "LAN status unavailable." : "No LAN sources reported."));

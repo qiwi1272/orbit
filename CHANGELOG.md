@@ -1,5 +1,33 @@
 # Changes
 
+## 0.16.0 · 2026-12-28
+
+**Waves 13, 14 and 14.1** bring daemon settings, Git comparisons and file
+previews into Workspace. If upgrading from 0.15.0 or earlier, extract into
+a [fresh directory](README.md#upgrading).
+
+- Open [Settings & Remotes](docs/guide.md#daemon-settings) to set defaults
+  on the selected daemon. Forgejo, Gitea and the LAN viewer use the effective
+  settings live. New projects pick up the default harness and interactive
+  Codex sessions preselect the saved profile when available.
+- The daemon saves non-secret values in `settings.json` (mode `0600`).
+  Environment overrides take precedence. Workspace sends only changed
+  fields in `PATCH /api/settings` so saving one tab preserves unrelated
+  edits in another. An unchanged form sends no request.
+- Added Gitea detection alongside Forgejo. The [offline Git remotes panel](docs/guide.md#compare-git-remotes)
+  shows redacted URLs, ahead and behind counts and up to ten unpushed
+  commits using local refs. Inspection never fetches or pushes.
+- The read-only [Files browser](docs/guide.md#browse-files) opens a project
+  or registered worktree with Git markers and bounded, redacted text previews.
+- Added `orbit-ctl settings`, `git-remotes` and `files`. The daemon advertises
+  `settings`, `git_remotes` and `files` in `GET /api/capabilities`.
+- [Fleet Hub](docs/fleet-hub.md#publish-status-snapshots) displays read-only
+  **Action queue** and **Telemetry** cards. `write_snapshot_atomic` publishes
+  `schema: 1` snapshots with `os.replace`.
+- Tightened import checks for the Workspace, Hub and accounts bundles.
+  Git URL redaction now calls `re.split` with `maxsplit=1` to avoid a
+  Python 3.14 deprecation warning.
+
 ## 0.15.1 · 2026-12-28
 
 **Upgrading from 0.15.0 or earlier** — Extract 0.15.1 into a
