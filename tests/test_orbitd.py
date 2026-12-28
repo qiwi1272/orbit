@@ -414,8 +414,10 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(b"private", content)
 
     async def test_lan_pair_origin_bearer_and_logout(self):
-        await self.start(host="127.0.0.1", lan=True)
+        await self.start(host="127.0.0.1", lan=True, allow_insecure_lan=True)
         self.assertTrue((await self.request("GET", "/api/health"))["auth_required"])
+        self.assertIn("default-src 'self'", self.headers["Content-Security-Policy"])
+        self.assertNotIn("Strict-Transport-Security", self.headers)
         error = await self.request("GET", "/api/projects", status=401)
         self.assertEqual(error["error"]["code"], "auth_required")
         await self.request("GET", "/api/accounts", status=401, Authorization="Bearer wrong")
@@ -446,10 +448,22 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error["error"]["code"], "rate_limited")
 
     async def test_peer_boundary_and_child_credentials(self):
-        await self.start(host="127.0.0.1", lan=True)
+        await self.start(host="127.0.0.1", lan=True, allow_insecure_lan=True)
         controller = self.daemon.auth.controller_token
-        sid = (await self.spawn({"Authorization": "Bearer " + controller}))["id"]
-        local = self.backend.spawns[sid][2]["ORBIT_TOKEN"]
+        auth_hdr = {"Authorization": "Bearer " + controller}
+        proj = (await self.request("POST", "/api/projects", self.project, 201, **auth_hdr))["project"]
+        grp = (await self.request("POST", "/api/groups",
+                                  {"project_id": proj["id"], "name": "Sec"}, 201, **auth_hdr))["group"]
+        standalone = (await self.request("POST", "/api/sessions",
+                                         {"project_id": proj["id"], "harness": "shell"},
+                                         201, **auth_hdr))["session"]
+        self.assertNotIn("ORBIT_TOKEN", self.backend.spawns[standalone["id"]][2])
+
+        coord = (await self.request("POST", "/api/sessions",
+                                    {"project_id": proj["id"], "group_id": grp["id"],
+                                     "role": "coordinator", "harness": "shell"},
+                                    201, **auth_hdr))["session"]
+        local = self.backend.spawns[coord["id"]][2]["ORBIT_TOKEN"]
         self.assertTrue(local != controller)
         await self.request("GET", "/api/accounts", Authorization="Bearer " + local)
         # Exercise the same router with a remote peer, without exposing a LAN port.
@@ -465,7 +479,184 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
         for path in ("/api/accounts/1/login", "/api/settings/hooks", "/api/auth/rotate"):
             await denied(path, controller, "loopback_only")
         await self.daemon.close()
-        self.assertEqual(self.backend.kills, [(sid, signal.SIGTERM)])
+        self.assertEqual(self.backend.kills, [(standalone["id"], signal.SIGTERM),
+                                              (coord["id"], signal.SIGTERM)])
+
+    async def test_wave15_1_lan_tls_required_key_validation_and_headers(self):
+        # Programmatic refusal when LAN/non-loopback lacks TLS without opt-in.
+        with self.assertRaises(ValueError):
+            orbitd.OrbitDaemon(host="127.0.0.1", lan=True, db_path=self.db_path)
+        with self.assertRaises(ValueError):
+            orbitd.OrbitDaemon(host="0.0.0.0", db_path=self.db_path)
+
+        # CLI refusal without --tls-cert/--tls-key or --allow-insecure-lan.
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-B", str(Path(orbitd.__file__).resolve()), "--lan", "--port", "0",
+            cwd=self.root, env={"HOME": str(self.root)}, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        _, err = await asyncio.wait_for(proc.communicate(), 5)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(b"--tls-cert", err)
+
+        # TLS key validation: reject loose permissions and symlinks via O_NOFOLLOW.
+        key_dir = self.root / "tls"
+        key_dir.mkdir(mode=0o700)
+        key = key_dir / "server.key"
+        key.write_text("dummy-key\n", encoding="utf-8")
+        key.chmod(0o600)
+        orbitd._validate_tls_key(key)
+        key.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            orbitd._validate_tls_key(key)
+        key.chmod(0o600)
+        link = key_dir / "link.key"
+        link.symlink_to(key)
+        with self.assertRaises(PermissionError):
+            orbitd._validate_tls_key(link)
+        link_dir = self.root / "tls-link"
+        link_dir.symlink_to(key_dir, target_is_directory=True)
+        with self.assertRaises(PermissionError):
+            orbitd._validate_tls_key(link_dir / "server.key")
+
+        # CSP always present; HSTS present only when tls=True.
+        plain_resp = orbitd.Response(200, {"ok": True}).encode(tls=False)
+        tls_resp = orbitd.Response(200, {"ok": True}).encode(tls=True)
+        self.assertIn(b"Content-Security-Policy: default-src 'self'", plain_resp)
+        self.assertNotIn(b"Strict-Transport-Security:", plain_resp)
+        self.assertIn(b"Strict-Transport-Security: max-age=31536000", tls_resp)
+
+    async def test_wave15_1_revoke_all_and_worker_token_scope_lifecycle(self):
+        await self.start(require_auth=True, observer_token=True)
+        controller = {"Authorization": "Bearer " + self.daemon.auth.controller_token}
+        local_hdr = {"Authorization": "Bearer " + self.daemon.auth.local_token}
+        cookie = await self.pair("controller")
+
+        # Non-loopback revoke-all is rejected as loopback_only.
+        req = orbitd.Request("POST", "/api/auth/revoke-all", {},
+                             {"host": self.host, "authorization": "Bearer " + self.daemon.auth.controller_token}, b"")
+        with self.assertRaises(orbitd.auth.HTTPError) as ctx:
+            await self.daemon._route(req, "192.0.2.9")
+        self.assertEqual(ctx.exception.code, "loopback_only")
+
+        proj = (await self.request("POST", "/api/projects", self.project, 201, **controller))["project"]
+        grp1 = (await self.request("POST", "/api/groups",
+                                   {"project_id": proj["id"], "name": "G1"}, 201, **controller))["group"]
+        grp2 = (await self.request("POST", "/api/groups",
+                                   {"project_id": proj["id"], "name": "G2"}, 201, **controller))["group"]
+
+        # Spawn worker in grp1 and verify scoped ORBIT_TOKEN.
+        worker = (await self.request("POST", "/api/sessions", {
+            "project_id": proj["id"], "group_id": grp1["id"], "role": "worker", "harness": "shell",
+        }, 201, **controller))["session"]
+        wid = worker["id"]
+        w_tok = self.backend.spawns[wid][2]["ORBIT_TOKEN"]
+        w_hdr = {"Authorization": "Bearer " + w_tok}
+
+        # Open a browser WS and revoke all browser sessions via loopback controller.
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.daemon.port)
+        try:
+            writer.write((
+                f"GET /ws/sessions/{wid} HTTP/1.1\r\nHost: {self.host}\r\nCookie: {cookie}\r\n"
+                "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            ).encode("ascii"))
+            await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+            revoked = await self.request("POST", "/api/auth/revoke-all", {}, 200, **local_hdr)
+            self.assertGreaterEqual(revoked["revoked_sessions"], 1)
+            self.assertGreaterEqual(revoked["closed_websockets"], 1)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        # Browser cookie is now dead, while local_token and worker token still work.
+        await self.request("GET", "/api/auth/me", status=401, Cookie=cookie)
+        await self.request("GET", "/api/auth/me", status=200, **local_hdr)
+
+        # Allowed worker reads & own-session board post.
+        self.assertEqual((await self.request("GET", "/api/auth/me", **w_hdr))["role"], "worker")
+        self.assertEqual((await self.request("GET", "/api/capabilities", **w_hdr))["role"], "worker")
+        self.assertEqual((await self.request("GET", f"/api/sessions/{wid}", **w_hdr))["session"]["id"], wid)
+        await self.request("GET", f"/api/groups/{grp1['id']}", **w_hdr)
+        await self.request("GET", f"/api/groups/{grp1['id']}/events", **w_hdr)
+        await self.request("GET", f"/api/groups/{grp1['id']}/health", **w_hdr)
+        ev = (await self.request("POST", f"/api/groups/{grp1['id']}/events",
+                                 {"kind": "handoff", "summary": "Done", "session_id": wid},
+                                 201, **w_hdr))["event"]
+        self.assertEqual(ev["session_id"], wid)
+
+        # Forged session_id or missing session_id on own group -> 403.
+        await self.request("POST", f"/api/groups/{grp1['id']}/events",
+                           {"kind": "handoff", "summary": "Spoof", "session_id": wid + 99}, 403, **w_hdr)
+        await self.request("POST", f"/api/groups/{grp1['id']}/events",
+                           {"kind": "handoff", "summary": "NoSid"}, 403, **w_hdr)
+
+        # Denied routes -> 403.
+        await self.request("GET", f"/api/groups/{grp2['id']}", status=403, **w_hdr)
+        await self.request("GET", "/api/projects", status=403, **w_hdr)
+        await self.request("POST", "/api/sessions",
+                           {"project_id": proj["id"], "harness": "shell"}, 403, **w_hdr)
+        await self.request("POST", f"/api/sessions/{wid}/input", {"text": "hi"}, 403, **w_hdr)
+        await self.request("POST", f"/api/sessions/{wid}/kill", {}, 403, **w_hdr)
+        await self.request("PATCH", "/api/settings", {"default_harness": "codex"}, 403, **w_hdr)
+        await self.request("POST", "/api/auth/revoke-all", {}, 403, **w_hdr)
+
+        # PATCH changing group revokes the worker token.
+        await self.request("PATCH", f"/api/sessions/{wid}", {"group_id": grp2["id"]}, 200, **controller)
+        await self.request("GET", "/api/auth/me", status=401, **w_hdr)
+
+        # Spawn another worker and verify exit revokes its token via _watch finally.
+        w2 = (await self.request("POST", "/api/sessions", {
+            "project_id": proj["id"], "group_id": grp1["id"], "role": "worker", "harness": "shell",
+        }, 201, **controller))["session"]
+        w2_tok = self.backend.spawns[w2["id"]][2]["ORBIT_TOKEN"]
+        await self.request("GET", "/api/auth/me", Authorization="Bearer " + w2_tok)
+        await self.request("POST", f"/api/sessions/{w2['id']}/kill", {}, 200, **controller)
+        await self.request("GET", "/api/auth/me", status=401, Authorization="Bearer " + w2_tok)
+
+        # Structured batch revokes all batch worker tokens in finally.
+        seen_tokens = []
+        class FakeExec:
+            async def run(self, sid, harness, prompt, cwd, env=None, **opts):
+                seen_tokens.append(env.get("ORBIT_TOKEN"))
+                return {"session_id": sid, "state": "done", "exit_code": 0, "summary": "ok"}
+
+        self.daemon.backends["structured"] = FakeExec()
+        await self.request("POST", f"/api/groups/{grp1['id']}/batch", {
+            "tasks": [{"harness": "codex", "prompt": "check"}], "post_board": False,
+        }, 200, **controller)
+        self.assertEqual(len(seen_tokens), 1)
+        self.assertIsNotNone(seen_tokens[0])
+        await self.request("GET", "/api/auth/me", status=401, Authorization="Bearer " + seen_tokens[0])
+
+    async def test_worker_token_revoked_on_silent_kill_and_project_delete(self):
+        class SilentKillBackend(EchoBackend):
+            async def kill(self, session_id, sig=signal.SIGTERM, grace_seconds=3.0):
+                self.kills.append((session_id, sig))
+
+        self.backend = SilentKillBackend()
+        await self.start(require_auth=True, observer_token=True)
+        controller = {"Authorization": "Bearer " + self.daemon.auth.controller_token}
+        proj = (await self.request("POST", "/api/projects",
+                                   {"name": "p", "root_path": str(self.root)}, 201, **controller))["project"]
+        grp = (await self.request("POST", "/api/groups",
+                                  {"project_id": proj["id"], "name": "g"}, 201, **controller))["group"]
+
+        # Worker ignoring/delaying exit on kill must still lose its token immediately.
+        w1 = (await self.request("POST", "/api/sessions", {
+            "project_id": proj["id"], "group_id": grp["id"], "role": "worker", "harness": "shell",
+        }, 201, **controller))["session"]
+        w1_tok = self.backend.spawns[w1["id"]][2]["ORBIT_TOKEN"]
+        await self.request("GET", "/api/auth/me", Authorization="Bearer " + w1_tok)
+        await self.request("POST", f"/api/sessions/{w1['id']}/kill", {}, 200, **controller)
+        await self.request("GET", "/api/auth/me", status=401, Authorization="Bearer " + w1_tok)
+
+        # Deleting a project must immediately revoke worker tokens of cascade-deleted sessions.
+        w2 = (await self.request("POST", "/api/sessions", {
+            "project_id": proj["id"], "group_id": grp["id"], "role": "worker", "harness": "shell",
+        }, 201, **controller))["session"]
+        w2_tok = self.backend.spawns[w2["id"]][2]["ORBIT_TOKEN"]
+        await self.request("GET", "/api/auth/me", Authorization="Bearer " + w2_tok)
+        await self.request("DELETE", f"/api/projects/{proj['id']}", status=204, **controller)
+        await self.request("GET", "/api/auth/me", status=401, Authorization="Bearer " + w2_tok)
 
     async def test_tls_cookie_and_expiry(self):
         auth = orbitd.auth.Auth(required=True, observer_token=False, tls=True)
@@ -1217,6 +1408,74 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
         argv = self.backend.spawns[spawned["session"]["id"]][0]
         self.assertIn("-p", argv)
         self.assertIn("fast", argv)
+
+    async def test_wave15_cloud_batch_routes_and_auth(self):
+        cloud_mod = orbitd.sibling("orbit_cloud_batch")
+        cfg_dir = self.root / "cloud-cfg"
+        cfg_dir.mkdir(mode=0o700)
+        cfg_path = cfg_dir / "cloud-batch.json"
+
+        class ScopedCloudBatch:
+            @staticmethod
+            def cloud_batch_status():
+                return cloud_mod.cloud_batch_status(cloud_mod.load_cloud_batch_config(path=cfg_path, env={}))
+
+            @staticmethod
+            def run_cloud_batch(db, gid, payload):
+                cfg = cloud_mod.load_cloud_batch_config(path=cfg_path, env={})
+                return cloud_mod.run_cloud_batch(db, gid, payload, config=cfg)
+
+        await self.start(require_auth=True, observer_token=True, cloud_batch=ScopedCloudBatch())
+        controller = {"Authorization": "Bearer " + self.daemon.auth.controller_token}
+        cookie = await self.pair("observer")
+
+        proj = (await self.request("POST", "/api/projects",
+                                   {"name": "CloudProj", "root_path": str(self.root), "default_harness": "shell"},
+                                   201, **controller))["project"]
+        group = (await self.request("POST", "/api/groups",
+                                    {"project_id": proj["id"], "name": "CloudGroup"},
+                                    201, **controller))["group"]
+
+        # Status endpoint is read-only and available to observers.
+        status = await self.request("GET", "/api/cloud-batch/status", Cookie=cookie)
+        self.assertEqual(status["schema"], 1)
+        self.assertFalse(status["enabled"])
+        self.assertEqual(status["limits"]["max_budget_usd"], 1.0)
+        self.assertEqual(status["limits"]["max_gb"], 100.0)
+
+        # Capabilities advertise cloud_batch.
+        caps = await self.request("GET", "/api/capabilities", Cookie=cookie)
+        self.assertIn("cloud_batch", caps["features"])
+
+        sample = {"tasks": [{"id": "t1", "prompt": "Summarize offline metrics."}], "bucket": "free"}
+        # Observer cannot run cloud batches on either route.
+        await self.request("POST", f"/api/groups/{group['id']}/cloud-batch", sample,
+                           403, Cookie=cookie, Origin=self.origin)
+        await self.request("POST", f"/api/groups/{group['id']}/batch", {**sample, "provider": "cloud"},
+                           403, Cookie=cookie, Origin=self.origin)
+
+        # Controller offline dry-run succeeds on both /cloud-batch and /batch (provider="cloud").
+        dry1 = await self.request("POST", f"/api/groups/{group['id']}/cloud-batch", sample, 200, **controller)
+        self.assertEqual(dry1["state"], "dry_run")
+        self.assertTrue(dry1["dry_run"])
+        self.assertIsNotNone(dry1["board_event_id"])
+        self.assertEqual(dry1["telemetry"]["kind"], "telemetry")
+
+        dry2 = await self.request("POST", f"/api/groups/{group['id']}/batch",
+                                  {**sample, "provider": "cloud", "post_board": False}, 200, **controller)
+        self.assertEqual(dry2["state"], "dry_run")
+        self.assertIsNone(dry2["board_event_id"])
+
+        # Live execution is rejected 403 while disabled on host.
+        await self.request("POST", f"/api/groups/{group['id']}/cloud-batch",
+                           {**sample, "dry_run": False}, 403, **controller)
+
+        # Caps and forbidden secrets are rejected 400.
+        await self.request("POST", f"/api/groups/{group['id']}/cloud-batch",
+                           {**sample, "total_budget_usd": 2.5}, 400, **controller)
+        await self.request("POST", f"/api/groups/{group['id']}/cloud-batch",
+                           {"tasks": [{"id": "s1", "prompt": "Use google.env to call API"}]},
+                           400, **controller)
 
     async def test_isolated_cli_and_signals(self):
         for sig in (signal.SIGINT, signal.SIGTERM):

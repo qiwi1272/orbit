@@ -73,6 +73,8 @@ FLEET = re.compile(r"/api/fleet")
 WORKTREE = re.compile(r"/api/projects/([0-9]+)/worktrees(?:/([^/]+)(?:/(diff))?)?")
 PROJECT_GIT = re.compile(r"/api/projects/([0-9]+)/git-remotes")
 PROJECT_FILES = re.compile(r"/api/projects/([0-9]+)/(files|file-preview)")
+CLOUD_BATCH_STATUS = re.compile(r"/api/cloud-batch/status")
+GROUP_CLOUD_BATCH = re.compile(r"/api/groups/([0-9]+)/cloud-batch")
 WEBSOCKET = re.compile(r"/ws/sessions/([0-9]+)")
 SIGNALS = {"SIGTERM": signal.SIGTERM, "SIGINT": signal.SIGINT, "SIGKILL": signal.SIGKILL}
 MAX_TAIL_BYTES = 65536
@@ -163,16 +165,53 @@ async def read_request(reader: asyncio.StreamReader) -> Request:
     return Request(method, path, dict(params), headers, await reader.readexactly(int(length)))
 
 
+_CSP = (
+    "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; "
+    "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+)
+
+
+def _validate_tls_key(path: str | Path) -> None:
+    """Verify the TLS private key is an owner-only regular file without symlinks."""
+    target = Path(path)
+    if not target.is_absolute():
+        target = Path.cwd() / target
+    parts = target.parts
+    if not parts or ".." in parts:
+        raise PermissionError("TLS private key path must not contain '..' components.")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    err = "TLS private key must be a regular file owned by the current user with mode 0600 (no symlinks)."
+    try:
+        with ExitStack() as stack:
+            directory = os.open(target.anchor or ".", dir_flags)
+            stack.callback(os.close, directory)
+            for part in parts[1:-1]:
+                child = os.open(part, dir_flags, dir_fd=directory)
+                stack.callback(os.close, child)
+                directory = child
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+    except OSError:
+        raise PermissionError(err) from None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or (info.st_mode & 0o077) != 0):
+        raise PermissionError(err)
+
+
 class Response(NamedTuple):
     status: int
     data: Any = None
     cookie: str | None = None
     media_type: str = JSON_TYPE
 
-    def encode(self) -> bytes:
+    def encode(self, *, tls: bool = False) -> bytes:
         lines = [f"HTTP/1.1 {self.status} {HTTPStatus(self.status).phrase}",
                  "Connection: close", "Cache-Control: no-store",
-                 "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY"]
+                 "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY",
+                 "Content-Security-Policy: " + _CSP]
+        if tls:
+            lines.append("Strict-Transport-Security: max-age=31536000")
         if self.cookie:
             lines.append("Set-Cookie: " + self.cookie)
         body = b""
@@ -288,17 +327,19 @@ class _Batch:
 
 
 class OrbitDaemon:
-    def __init__(self, *, host=None, port=DEFAULT_PORT, lan=False, require_auth=False,
-                 observer_token=False, ssl_context=None, db_path=None, web_root=WEB_ROOT,
-                 backend=None, exec_backend=None, groups=None, forgejo=None, worktrees=None,
-                 lan_viewer=None, recovery=None, batch=None, doctor=None,
+    def __init__(self, *, host=None, port=DEFAULT_PORT, lan=False, allow_insecure_lan=False,
+                 require_auth=False, observer_token=False, ssl_context=None, db_path=None,
+                 web_root=WEB_ROOT, backend=None, exec_backend=None, groups=None, forgejo=None,
+                 worktrees=None, lan_viewer=None, recovery=None, batch=None, doctor=None,
                  search=None, dispatch=None, portable=None, remotes=None,
-                 shared=None, hub=None, settings=None, files=None):
+                 shared=None, hub=None, settings=None, files=None, cloud_batch=None):
         self.host = host if host is not None else ("0.0.0.0" if lan else "127.0.0.1")
         if not self.host or not 0 <= port <= 65535:
             raise ValueError("Expected a host and a port between 0 and 65535.")
         self.port = port
         self.lan = lan or not auth.is_loopback(self.host)
+        if self.lan and ssl_context is None and not allow_insecure_lan:
+            raise ValueError("LAN mode requires --tls-cert and --tls-key (or --allow-insecure-lan).")
         self.ssl_context = ssl_context
         self.auth = auth.Auth(required=self.lan or require_auth or observer_token,
                               observer_token=observer_token, tls=ssl_context is not None)
@@ -322,6 +363,7 @@ class OrbitDaemon:
         self._hub = hub
         self._settings = settings
         self._files = files
+        self._cloud_batch = cloud_batch
         self.daemon_id = None
         self.server = None
         self._local_server = None
@@ -412,6 +454,7 @@ class OrbitDaemon:
                     with suppress(LookupError):
                         store.update_session(self.db, sid, state="exited")
             finally:
+                self.auth.revoke_all_worker_tokens()
                 self._resources.close()
 
     async def _teardown(self, backend):
@@ -451,13 +494,13 @@ class OrbitDaemon:
                 result = error(500, "internal_error", "Operation failed.")
             if isinstance(result, Upgrade):
                 identity = result.identity
-                self._websockets[task] = identity
+                self._websockets[task] = (identity, auth.normalize_peer(peer))
                 writer.write(result.headers)
                 timeout = None if identity.expires_at is None else identity.expires_at - time.time()
                 await asyncio.wait_for(ws.serve(reader, writer, result.backend, result.session_id,
                                                 identity.role), timeout)
             else:
-                writer.write(result.encode())
+                writer.write(result.encode(tls=self.auth.tls))
                 await asyncio.wait_for(writer.drain(), 15)
         except (ConnectionError, asyncio.TimeoutError, ssl.SSLError):
             pass
@@ -479,7 +522,7 @@ class OrbitDaemon:
         if method == "GET" and not path.startswith(("/api/", "/ws/")):
             return await asyncio.to_thread(static_file, self.web_root, path)
         if method == "GET" and path == "/api/health":
-            return Response(200, {"version": "0.16.0", "daemon_id": self.daemon_id,
+            return Response(200, {"version": "0.16.1", "daemon_id": self.daemon_id,
                                   "bind_mode": "lan" if self.lan else "loopback",
                                   "auth_required": self.auth.required, "harnesses": self.harnesses,
                                   "active_sessions": len(self._watchers),
@@ -507,6 +550,8 @@ class OrbitDaemon:
         worktree_match = WORKTREE.fullmatch(path)
         project_git_match = PROJECT_GIT.fullmatch(path)
         project_files_match = PROJECT_FILES.fullmatch(path)
+        cloud_batch_status_match = CLOUD_BATCH_STATUS.fullmatch(path)
+        group_cloud_batch_match = GROUP_CLOUD_BATCH.fullmatch(path)
         mutation = method != "GET"
         if mutation or upgrade:
             self.auth.check_origin(headers)
@@ -534,15 +579,30 @@ class OrbitDaemon:
                       and worktree_match[2] == "prune" and worktree_match[3] is None)
                   or (project_git_match and method == "GET")
                   or (project_files_match and method == "GET")
+                  or (cloud_batch_status_match and method == "GET")
+                  or (group_cloud_batch_match and method == "POST")
                   or path in ("/api/auth/me", "/api/accounts"))
         # Both roles can discard their own credential, including open streams.
         if method == "POST" and path == "/api/auth/logout":
+            if identity.role == "worker":
+                raise auth.HTTPError(403, "forbidden", "Worker token is not permitted on this route.")
             revoked = self.auth.logout(identity, headers)
-            for task, owner in self._websockets.items():
+            for task, (owner, _ws_peer) in list(self._websockets.items()):
                 if owner in revoked:
                     task.cancel()
             return Response(204, cookie=self.auth.cookie(None))
-        self.auth.authorize(identity, peer, mutation=mutation, host_only=not remote)
+        if identity.role == "worker":
+            self._authorize_worker(identity, peer, method, path, resource, request)
+        else:
+            self.auth.authorize(identity, peer, mutation=mutation, host_only=not remote)
+        if method == "POST" and path == "/api/auth/revoke-all":
+            revoked = self.auth.revoke_all_sessions()
+            closed = 0
+            for task, (owner, ws_peer) in list(self._websockets.items()):
+                if owner in revoked or not auth.is_loopback(ws_peer):
+                    task.cancel()
+                    closed += 1
+            return Response(200, {"revoked_sessions": len(revoked), "closed_websockets": closed})
         if method == "GET" and upgrade:
             sid = int(upgrade[1])
             backend = self._managed(sid)
@@ -662,7 +722,7 @@ class OrbitDaemon:
             except (auth.HTTPError, OSError, ValueError, RuntimeError):
                 shared_summary = None
             return Response(200, self._hub_service().build_capabilities(
-                daemon_id=self.daemon_id, version="0.16.0",
+                daemon_id=self.daemon_id, version="0.16.1",
                 bind_mode="lan" if self.lan else "loopback",
                 auth_required=self.auth.required, role=identity.role,
                 harnesses=self.harnesses, active_sessions=len(self._watchers),
@@ -697,7 +757,7 @@ class OrbitDaemon:
                 raise ValueError("refresh must be 0 or 1.")
             local_health = {
                 "daemon_id": self.daemon_id,
-                "version": "0.16.0",
+                "version": "0.16.1",
                 "bind_mode": "lan" if self.lan else "loopback",
                 "auth_required": self.auth.required,
                 "harnesses": self.harnesses,
@@ -750,6 +810,13 @@ class OrbitDaemon:
             return await self._project_git_remotes(int(project_git_match[1]), query)
         if project_files_match and method == "GET":
             return await self._project_files(int(project_files_match[1]), project_files_match[2], query)
+        if cloud_batch_status_match and method == "GET":
+            fields(query, "")
+            return Response(200, await asyncio.to_thread(self._cloud_batch_service().cloud_batch_status))
+        if group_cloud_batch_match and method == "POST":
+            return await self._group_cloud_batch(
+                identity, peer, headers, int(group_cloud_batch_match[1]), request.json()
+            )
         if not resource:
             raise LookupError("Unknown route.")
         kind, item, action = resource.groups()
@@ -796,6 +863,8 @@ class OrbitDaemon:
         elif method == "DELETE":
             sessions = store.list_sessions(self.db, project_id=pid)
             await asyncio.gather(*(self._stop(s) for s in sessions))
+            for session in sessions:
+                self.auth.revoke_worker_token(session["id"])
             if not store.delete_project(self.db, pid):
                 raise LookupError("Project not found.")
             return Response(204)
@@ -811,10 +880,45 @@ class OrbitDaemon:
             env.pop(name, None)
         if session["group_id"] is not None:
             env["ORBIT_GROUP_ID"] = str(session["group_id"])
+        role = session.get("role", "standalone")
         if self.auth.required:
-            env["ORBIT_TOKEN"] = self.auth.local_token
+            if role == "coordinator":
+                env["ORBIT_TOKEN"] = self.auth.local_token
+            elif role == "worker":
+                env["ORBIT_TOKEN"] = self.auth.issue_worker_token(
+                    session["id"], session.get("group_id"), session.get("project_id")
+                )
         env.setdefault("TERM", "xterm-256color")
         return env
+
+    @staticmethod
+    def _authorize_worker(identity: auth.Identity, peer: str, method: str, path: str,
+                          resource, request: Request) -> None:
+        if not auth.is_loopback(peer):
+            raise auth.HTTPError(403, "loopback_only", "Worker tokens require a loopback connection.")
+        own_sid = identity.session_id
+        own_gid = identity.group_id
+        if method == "GET":
+            if path in ("/api/capabilities", "/api/auth/me"):
+                return
+            if resource:
+                kind, item, action = resource.groups()
+                item_id = int(item) if item else None
+                if kind == "sessions" and own_sid is not None and item_id == own_sid and action is None:
+                    return
+                if (kind == "groups" and own_gid is not None and item_id == own_gid
+                        and action in (None, "events", "health")):
+                    return
+            raise auth.HTTPError(403, "forbidden", "Worker token is not permitted on this route.")
+        if method == "POST" and resource:
+            kind, item, action = resource.groups()
+            item_id = int(item) if item else None
+            if kind == "groups" and own_gid is not None and item_id == own_gid and action == "events":
+                data = request.json()
+                if type(data.get("session_id")) is int and data["session_id"] == own_sid:
+                    return
+                raise auth.HTTPError(403, "forbidden", "Worker tokens may only post events for their own session.")
+        raise auth.HTTPError(403, "forbidden", "Worker token is not permitted on this route.")
 
     def _managed(self, sid):
         session = store.get_session(self.db, sid)
@@ -932,6 +1036,7 @@ class OrbitDaemon:
                         )
                 with suppress(LookupError):  # A concurrent project deletion can remove the reservation.
                     store.update_session(self.db, sid, state="error")
+                self.auth.revoke_worker_token(sid)
             raise
         self._watchers[sid] = asyncio.create_task(self._watch(sid, backend))
         return Response(201, {"session": session, "runtime": runtime})
@@ -949,6 +1054,7 @@ class OrbitDaemon:
         except LookupError:
             pass  # The session or its project has been deleted.
         finally:
+            self.auth.revoke_worker_token(sid)
             self._watchers.pop(sid, None)
 
     async def _stop(self, session):
@@ -959,6 +1065,7 @@ class OrbitDaemon:
 
     async def _discard(self, session):
         sid = session["id"]
+        self.auth.revoke_worker_token(sid)
         watcher = self._watchers.pop(sid, None)
         if watcher is not None:
             if not watcher.done():
@@ -1008,7 +1115,10 @@ class OrbitDaemon:
                 return Response(200, {"session": session, "runtime": runtime})
             if method == "PATCH":
                 fields(data, "group_id role title external_id account_id cwd worktree_path state")
-                return Response(200, {"session": store.update_session(self.db, sid, **data)})
+                updated = store.update_session(self.db, sid, **data)
+                if updated["role"] != session["role"] or updated["group_id"] != session["group_id"]:
+                    self.auth.revoke_worker_token(sid)
+                return Response(200, {"session": updated})
             if method == "DELETE":
                 force = fields(query, "force").get("force", "0")
                 if force not in ("0", "1"):
@@ -1134,6 +1244,7 @@ class OrbitDaemon:
                 with suppress(asyncio.TimeoutError, asyncio.CancelledError):
                     await asyncio.wait_for(asyncio.shield(watcher), 1)
             store.update_session(self.db, sid, state="exited")
+            self.auth.revoke_worker_token(sid)
             return Response(200, {"session_id": sid, "state": "exited"})
         raise LookupError("Unknown session route.")
 
@@ -1370,6 +1481,14 @@ class OrbitDaemon:
                 raise auth.HTTPError(409, "conflict", "File browser service unavailable.") from None
         return self._files
 
+    def _cloud_batch_service(self):
+        if self._cloud_batch is None:
+            try:
+                self._cloud_batch = sibling("orbit_cloud_batch")
+            except FileNotFoundError:
+                raise auth.HTTPError(409, "conflict", "Cloud batch service unavailable.") from None
+        return self._cloud_batch
+
     async def _project_git_remotes(self, pid: int, query: dict[str, str]):
         project = store.get_project(self.db, pid)
         if not project:
@@ -1440,7 +1559,24 @@ class OrbitDaemon:
                 raise auth.HTTPError(409, "conflict", "Group service unavailable.") from None
         return self.groups
 
+    async def _group_cloud_batch(self, identity, peer, headers, gid, data):
+        cloud_svc = self._cloud_batch_service()
+        async with self._mutation_lock:
+            if identity.token:
+                self.auth.authenticate(peer, headers)
+            if store.get_group(self.db, gid) is None:
+                raise LookupError("Group not found.")
+
+        def _run():
+            with store.open_directory(self.db_path) as db_conn:
+                return cloud_svc.run_cloud_batch(db_conn, gid, data)
+
+        result = await asyncio.to_thread(_run)
+        return Response(200, result)
+
     async def _group_batch(self, identity, peer, headers, gid, data):
+        if isinstance(data, dict) and data.get("provider") == "cloud":
+            return await self._group_cloud_batch(identity, peer, headers, gid, data)
         params = fields(data, "tasks max_concurrency post_board", "tasks")
         max_concurrency = params.get("max_concurrency")
         post_board = params.get("post_board", True)
@@ -1478,13 +1614,23 @@ class OrbitDaemon:
         def on_worker_delta(delta: int) -> None:
             self._active_batch_workers = max(0, self._active_batch_workers + delta)
 
-        results = await batch_svc.run_structured_batch(
-            backend, self.db, gid, params["tasks"],
-            max_concurrency=max_concurrency, post_board=post_board,
-            env_factory=self._environment,
-            codex_shared=codex_shared, active_workers=active_workers,
-            on_worker_delta=on_worker_delta,
-        )
+        batch_sids: list[int] = []
+
+        def batch_env(session):
+            batch_sids.append(session["id"])
+            return self._environment(session)
+
+        try:
+            results = await batch_svc.run_structured_batch(
+                backend, self.db, gid, params["tasks"],
+                max_concurrency=max_concurrency, post_board=post_board,
+                env_factory=batch_env,
+                codex_shared=codex_shared, active_workers=active_workers,
+                on_worker_delta=on_worker_delta,
+            )
+        finally:
+            for sid in batch_sids:
+                self.auth.revoke_worker_token(sid)
         return Response(200, {"group_id": gid, "results": results})
 
     async def _dispatch(self, group, data):
@@ -1538,21 +1684,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--host", help="bind address (default 127.0.0.1, or 0.0.0.0 with --lan)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="TCP port (default %(default)s)")
-    parser.add_argument("--lan", action="store_true", help="enable LAN mode and require authentication")
+    parser.add_argument("--lan", action="store_true", help="enable LAN mode and require TLS + authentication")
+    parser.add_argument("--allow-insecure-lan", action="store_true",
+                        help="allow plaintext HTTP in LAN mode (not recommended)")
     parser.add_argument("--require-auth", action="store_true", help="require pairing even on loopback")
     parser.add_argument("--observer-token", action="store_true", help="also enable read-only pairing")
     parser.add_argument("--tls-cert", help="TLS certificate chain (PEM)")
-    parser.add_argument("--tls-key", help="TLS private key (PEM)")
+    parser.add_argument("--tls-key", help="TLS private key (PEM, owner-only mode 0600)")
     parser.add_argument("--db", help="SQLite database path (default ~/.orbit-agy/accounts.sqlite3)")
     args = parser.parse_args()
     if bool(args.tls_cert) != bool(args.tls_key):
         parser.error("--tls-cert and --tls-key must be supplied together")
+    lan_mode = args.lan or (args.host is not None and not auth.is_loopback(args.host))
+    if lan_mode and not args.tls_cert and not args.allow_insecure_lan:
+        parser.error("LAN mode requires --tls-cert and --tls-key (or pass --allow-insecure-lan)")
     context = None
     try:
         if args.tls_cert:
+            _validate_tls_key(args.tls_key)
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(args.tls_cert, args.tls_key)
         daemon = OrbitDaemon(host=args.host, port=args.port, lan=args.lan,
+                             allow_insecure_lan=args.allow_insecure_lan,
                              require_auth=args.require_auth, observer_token=args.observer_token,
                              ssl_context=context, db_path=args.db)
         asyncio.run(run(daemon))

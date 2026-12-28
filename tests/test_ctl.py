@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -52,7 +53,8 @@ class OrbitCtlTests(unittest.TestCase):
         script = Path(ctl.__file__).resolve()
         result = subprocess.run([sys.executable, "-I", "-B", str(script), "--help"],
                                 cwd="/", env={}, capture_output=True, text=True, check=True)
-        for subcommand in ("spawn", "send", "status", "summary", "board", "settings", "git-remotes", "files"):
+        for subcommand in ("spawn", "send", "status", "summary", "board", "settings", "git-remotes", "files",
+                           "cloud-batch", "hub-publish"):
             self.assertIn(subcommand, result.stdout)
 
     def test_status_environment_and_flag_precedence(self):
@@ -491,6 +493,169 @@ class OrbitCtlTests(unittest.TestCase):
         self.assertIn("HTTP 403", self.output)
         self.assertNotIn("fictional", self.output)
 
+    def test_cloud_batch_status(self):
+        reply = {
+            "schema": 1, "enabled": False, "runner_configured": False, "runner_name": None,
+            "snapshot_dir_configured": True,
+            "limits": {"max_budget_usd": 1.0, "max_gb": 100, "max_tasks": 32, "max_workers": 8},
+        }
+        request, = self.invoke(["cloud-batch", "status"], reply)
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.full_url, BASE + "/api/cloud-batch/status")
+        self.invoke(["cloud-batch", "status"], reply, human=True)
+        self.assertIn("dry-run only", self.output)
+        self.assertIn("100 GB", self.output)
+        self.invoke(["cloud-batch", "status"], dict(reply, enabled=True, runner_configured=True,
+                                                    runner_name="runner.py"), human=True)
+        self.assertIn("live runner ready", self.output)
+        self.assertIn("runner.py", self.output)
+
+    def test_cloud_batch_request_timeout_and_malformed_result(self):
+        status_reply = {
+            "schema": 1, "enabled": False, "runner_configured": False, "runner_name": None,
+            "snapshot_dir_configured": True,
+            "limits": {"max_budget_usd": 1.0, "max_gb": 100, "max_tasks": 32, "max_workers": 8},
+        }
+        run_reply = {
+            "schema": 1, "provider": "cloud", "group_id": 4, "state": "done", "dry_run": True,
+            "bucket": "free", "task_count": 1, "workers": 3, "snapshot_published": False,
+            "results": [{"id": "a"}], "board_summary": "Done",
+        }
+        opener = Mock()
+        opener.open.side_effect = [
+            io.BytesIO(json.dumps(status_reply).encode()),
+            io.BytesIO(json.dumps(run_reply).encode()),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "tasks.json"
+            manifest.write_text(json.dumps([{"prompt": "Check timeout"}]), encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(ctl.urllib.request, "build_opener", return_value=opener), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(ctl.main(["cloud-batch", "status", "--json"]), 0)
+                self.assertEqual(
+                    ctl.main(["cloud-batch", "run", "--group", "4", "--manifest", str(manifest), "--json"]),
+                    0,
+                )
+        self.assertEqual(opener.open.call_args_list[0].kwargs["timeout"], 15)
+        self.assertEqual(opener.open.call_args_list[1].kwargs["timeout"], 150)
+
+    def test_cloud_batch_dry_run_and_live_options(self):
+        tasks = [{"id": "a", "title": "Review", "prompt": "Check π\nthen report", "kind": "review"}]
+        reply = {
+            "schema": 1, "provider": "cloud", "group_id": 4, "state": "dry_run", "dry_run": True,
+            "bucket": "free", "task_count": 1, "workers": 3, "snapshot_published": False,
+            "usage": {"estimated_usd": 0.01, "spent_usd": 0, "scanned_gb": 0},
+            "results": [{"id": "a", "state": "dry_run", "summary": "Ready"}], "board_summary": "Plan ready",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "tasks.json"
+            args = ["cloud-batch", "run", "--manifest", str(manifest)]
+            # Neither a manifest nor an inherited group can authorize execution.
+            manifest.write_text(json.dumps({"tasks": tasks, "dry_run": False, "total_budget_usd": 1,
+                                            "publish_snapshot": True}), encoding="utf-8")
+            self.assertEqual(self.invoke(args, env={"ORBIT_GROUP_ID": "9"}, success=False), [])
+            request, = self.invoke([*args, "--group", "4"], reply, env={"ORBIT_GROUP_ID": "9"})
+            self.assertEqual(self.post_body(request, "/api/groups/4/cloud-batch"), {
+                "schema": 1, "provider": "cloud", "tasks": tasks, "bucket": "free", "dry_run": True,
+                "total_budget_usd": 0.05, "max_gb": 25, "workers": 3, "post_board": True,
+                "publish_snapshot": False, "snapshot_name": "cloud_batch_telemetry",
+            })
+            manifest.write_text(json.dumps(tasks, ensure_ascii=False), encoding="utf-8")
+            request, = self.invoke(
+                ["--group", "4", *args, "--bucket", "radar", "--budget-usd", "0.25", "--max-gb", "75",
+                 "--workers", "8", "--live", "--no-board", "--publish-snapshot", "--snapshot-name", "usage"],
+                dict(reply, state="done", dry_run=False, bucket="radar", snapshot_published=True,
+                     results=[{"id": "a", "state": "done", "summary": "OK"}], board_summary="All done"),
+                human=True,
+            )
+            self.assertEqual(self.post_body(request, "/api/groups/4/cloud-batch"), {
+                "schema": 1, "provider": "cloud", "tasks": tasks, "bucket": "radar", "dry_run": False,
+                "total_budget_usd": 0.25, "max_gb": 75, "workers": 8, "post_board": False,
+                "publish_snapshot": True, "snapshot_name": "usage",
+            })
+            self.assertIn("All done", self.output)
+            self.assertIn("radar", self.output)
+            self.assertNotIn(tasks[0]["prompt"], self.output)
+
+    def test_cloud_batch_bounds_checked_before_http(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "tasks.json"
+            args = ["cloud-batch", "run", "--group", "4", "--manifest", str(manifest)]
+            valid = b'[{"prompt":"Check"}]'.ljust(256 * 1024)
+            manifest.write_bytes(valid)
+            self.invoke(args, {"provider": "cloud", "state": "dry_run"})
+            for flags in (["--budget-usd", "nan"], ["--budget-usd", "1.01"], ["--budget-usd", "0"],
+                          ["--max-gb", "-1"], ["--max-gb", "101"], ["--workers", "0"], ["--workers", "9"],
+                          ["--bucket", "unknown"]):
+                with self.subTest(flags=flags):
+                    self.assertEqual(self.invoke([*args, *flags], success=False), [])
+            for raw in (valid + b" ", b"fictional", b"{}", b"[]", b'{"tasks":{}}', b"[null]",
+                        b'[{"prompt":" "}]', b'[{"prompt":"Check","id":NaN}]',
+                        json.dumps([{"prompt": "Check"}] * 33).encode()):
+                with self.subTest(size=len(raw)):
+                    manifest.write_bytes(raw)
+                    self.assertEqual(self.invoke(args, success=False), [])
+                    self.assertNotIn("fictional", self.output)
+
+    def test_cloud_batch_redacts_results_and_fails_on_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "tasks.json"
+            manifest.write_bytes(b'[{"prompt":"Check"}]')
+            args = ["cloud-batch", "run", "--group", "4", "--manifest", str(manifest)]
+            reply = {"provider": "cloud", "state": "error", "board_summary": "Failed token=fictional",
+                     "results": [{"id": "a", "state": "error", "summary": "Bearer fictional",
+                                  "api_key": "fictional"}]}
+            for human in (False, True):
+                with self.subTest(human=human):
+                    self.invoke(args, reply, human=human, success=False)
+                    self.assertNotIn("fictional", self.output)
+                    self.assertIn("[redacted]", self.output)
+                    if not human:
+                        self.assertEqual(json.loads(self.output)["results"][0]["state"], "error")
+            error = HTTPError(BASE, 403, "Forbidden", {},
+                              io.BytesIO(b'{"error":{"message":"Disabled password=fictional"}}'))
+            self.invoke([*args, "--live"], error, success=False)
+            self.assertIn("HTTP 403", self.output)
+            self.assertNotIn("fictional", self.output)
+
+    def test_hub_publish_file_and_stdin_replace_locally(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "input.json"
+            source.write_bytes(b'{"kind":"telemetry","api_key":"fictional","summary":"OK token=fictional"}')
+            directory = Path(tmp) / "snapshots"
+            target = directory / "usage.json"
+            args = ["hub-publish", "--snapshot-dir", str(directory), "--name", "usage"]
+            with patch.object(ctl, "Client") as client:
+                self.assertEqual(self.invoke([*args, "--input", str(source), "--json"], human=True), [])
+                client.assert_not_called()
+            self.assertEqual(json.loads(self.output), {"ok": True, "name": "usage", "path": str(target),
+                                                       "bytes": target.stat().st_size})
+            self.assertEqual(json.loads(target.read_bytes()), {
+                "schema": 1, "kind": "telemetry", "api_key": "[redacted]", "summary": "OK token=[redacted]",
+            })
+            with patch.object(sys, "stdin", io.StringIO('{"schema":1,"title":"Δ"}')), \
+                    patch.object(os, "replace", wraps=os.replace) as replace:
+                self.assertEqual(self.invoke(args, human=True), [])
+            replace.assert_called_once()
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(target.read_bytes()), {"schema": 1, "title": "Δ"})
+            self.assertEqual(list(directory.iterdir()), [target])
+            self.assertIn(str(target), self.output)
+            self.assertIn(f"{target.stat().st_size} bytes", self.output)
+
+    def test_hub_publish_rejects_invalid_input_before_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "usage.json"
+            target.write_bytes(b'{"schema":1}')
+            args = ["hub-publish", "--snapshot-dir", tmp, "--name"]
+            for name, raw in ((".usage", b"{}"), ("usage", b"[]"), ("usage", b'{"schema":2}'),
+                              ("usage", b"fictional"), ("usage", b"{}".ljust(256 * 1024 + 1))):
+                with self.subTest(name=name, size=len(raw)), patch.object(sys, "stdin", io.BytesIO(raw)):
+                    self.assertEqual(self.invoke([*args, name], success=False), [])
+                    self.assertNotIn("fictional", self.output)
+                    self.assertEqual(target.read_bytes(), b'{"schema":1}')
+
     def test_lan_snapshot_and_restart_commands(self):
         lan_reply = {
             "configured": True, "reachable": True, "base_url": "http://192.168.1.20:8080",
@@ -590,7 +755,6 @@ class OrbitCtlTests(unittest.TestCase):
         self.assertIn("ready", self.output)
 
     def test_export_import_and_remotes_commands(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "bundle.json"
             bundle = {
@@ -670,7 +834,6 @@ class OrbitCtlTests(unittest.TestCase):
         self.assertEqual(self.post_body(req, "/api/sessions")["profile"], "fast")
 
     def test_wave10_context_and_install_kit(self):
-        import tempfile
         caps_reply = {
             "schema": 1, "daemon_id": "a" * 32, "version": "0.15.0", "bind_mode": "loopback",
             "role": "controller", "bundle_schema": 1, "active_sessions": 2, "features": ["shared_servers"],

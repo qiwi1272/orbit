@@ -26,7 +26,7 @@ ROOT_FILES = {
     "accounts": ("orbit.py", "orbit_status.py", "orbit_title.py", "orbit_notify.py"),
 }
 LIB_MODULES = {
-    "daemon": ("db auth ws pty exec harnesses groups dispatch worktrees batch recovery search "
+    "daemon": ("db auth ws pty exec harnesses groups dispatch worktrees batch cloud_batch recovery search "
                "portable remotes settings files shared forgejo lan_viewer waves doctor agent_kit"),
     "workspace": "remotes forgejo lan_viewer ws",
     "hub": "forgejo lan_viewer remotes",

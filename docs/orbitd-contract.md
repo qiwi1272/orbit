@@ -1,7 +1,7 @@
-# Orbit Daemon (`orbitd`) Interface Contract — 0.16.0
+# Orbit Daemon (`orbitd`) Interface Contract — 0.16.1
 
 This contract defines the HTTP routes, JSON fields, WebSocket framing,
-authentication headers and cookies, and `SessionBackend` methods for Orbit 0.16.0.
+authentication headers and cookies, and `SessionBackend` methods for Orbit 0.16.1.
 
 ---
 
@@ -56,7 +56,7 @@ When `orbitd` spawns a session, it inherits the host environment and injects:
 - `ORBIT_PROJECT_ID`: string integer project ID
 - `ORBIT_GROUP_ID`: string integer group ID (only if attached to a group)
 - `ORBIT_CTL`: absolute path to this daemon's `orbit_ctl.py`
-- `ORBIT_TOKEN`: optional bearer token for local `orbit-ctl` calls when `--require-auth` is enabled (never logged or returned by API)
+- `ORBIT_TOKEN` is a loopback bearer credential for `orbit-ctl`. The daemon clears any inherited value. When authentication is required, `standalone` receives no token, `coordinator` receives the controller's `local_token`, and `worker` receives a [per-session token](#worker-tokens). Never log or return these tokens in API responses.
 
 `orbit_harnesses.build_command(harness, mode, **kwargs)` validates executables, IDs, paths, models, and prompts before spawn:
 - `agy` `pty`: `[exe, ...]` (supports `resume_id`, `model`, `effort`, `agent_mode`, `project`, `add_dirs`)
@@ -185,27 +185,60 @@ class SessionBackend(Protocol):
 
 ## 4. LAN Auth & Security Contract
 
-### Bind Defaults
-- Default bind: `127.0.0.1`, port `4780` (`--host`, `--port`).
-- Opt-in LAN mode: `--lan` binds `0.0.0.0` (or explicit `--host <lan-ip>`).
-- Optional TLS: `--tls-cert <path> --tls-key <path>` (strongly recommended on shared Wi-Fi).
+### Bind Defaults and Response Headers
+
+The default listener is `127.0.0.1:4780`. Use `--host` and `--port` to
+override it. With `--lan`, the default host is `0.0.0.0`. Both `--lan`
+and a non-loopback `--host` require `--tls-cert` and `--tls-key` unless
+the operator explicitly permits plaintext with `--allow-insecure-lan`.
+Authentication remains required with this override.
+
+The daemon opens each parent directory and the key itself with
+`O_NOFOLLOW`, rejecting symlinks throughout the path. The key must be a
+regular file owned by the daemon's effective UID with no group or other
+permissions (`st_mode & 0o077 == 0`, normally `0600`).
+
+Every HTTP response carries the following Content Security Policy (CSP).
+Over TLS, the daemon adds HTTP Strict Transport Security (HSTS).
+
+```http
+Content-Security-Policy: default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'
+Strict-Transport-Security: max-age=31536000
+```
 
 ### Authentication Rules
-1. **Loopback default (`127.0.0.1` / `::1` without `--require-auth`):**
-   - Requests from loopback peers receive implicit role `"controller"`.
-   - Requests from non-loopback peers are rejected with `401` unless paired.
-2. **LAN mode (`--lan`, non-loopback `--host`, or `--require-auth`):**
-   - On startup, `orbitd` generates high-entropy pairing secrets (`secrets.token_urlsafe(32)`):
-     - One `controller` token (required).
-     - One optional `observer` token (read-only monitoring across LAN devices).
-   - Tokens are printed once to host stdout/stderr and **never** written to SQLite.
-   - `POST /api/auth/pair` validates `token` via `hmac.compare_digest` (rate-limited, e.g. 5 failures / 60s per IP → `429`), creates an opaque server-side session token, and sets:
-     ```
-     Set-Cookie: orbit_session=<opaque>; HttpOnly; SameSite=Strict; Path=/
-     ```
-     Append `; Secure` whenever TLS is enabled.
-   - Non-browser clients (`orbit-ctl`) may send `Authorization: Bearer <token>` (accepting either a pairing token or an active session token) instead of cookies.
-   - Validate `Origin` header on cookie-authenticated mutating HTTP requests and WebSocket upgrades (must match `Host` when present).
+
+- Use the TCP peer address, ignoring forwarding headers. Normalize IPv4-mapped IPv6 to IPv4 before loopback checks, rate limiting and session matching. Only normalized `127.0.0.1` and `::1` count as loopback.
+- Default loopback mode (`auth.required=False`) grants implicit controller access on loopback. `--require-auth`, `--lan`, a non-loopback `--host` or `--observer-token` requires authentication even for local clients.
+- When authentication is required, the daemon generates a controller pairing token and, with `--observer-token`, a read-only observer token using `secrets.token_urlsafe(32)`. It displays them once at startup and never writes them to SQLite.
+- Before validating a pairing token with `hmac.compare_digest`, check two rolling 60-second limits. After 5 failures per IP or 20 globally, reject further pairing attempts in the affected scope with `429 rate_limited`. Track at most 1,024 IPs, pruning expired entries before evicting the oldest buckets.
+- Successful pairing sets an opaque `orbit_session` cookie. The server-side session expires after 24 hours. A non-loopback session is bound to the normalized pairing IP. Another IP, including loopback, receives `401`. Loopback sessions are unbound across `127.0.0.1` and `::1`.
+- `Authorization: Bearer <token>` accepts a pairing token or active session token. The same expiry and peer checks apply to session tokens sent as cookies or bearers. The controller's `local_token` and worker tokens are loopback-only.
+- For mutations and WebSocket upgrades, check `Origin` when present against the request scheme and `Host`.
+
+### Worker Tokens
+
+Enable `--require-auth` or `--lan` to enforce worker scope. The daemon
+checks a worker bearer before the implicit loopback controller fallback,
+so a valid worker token always identifies a worker. In default loopback
+mode, clients can omit credentials and still act as controllers.
+
+Each worker token is bound to its session, group and project. Non-loopback
+use returns `401`. On loopback, the worker may use only these authenticated
+routes, where `<sid>` is its own session and `<gid>` is its assigned group.
+
+| Method | Routes | Condition |
+| --- | --- | --- |
+| `GET` | `/api/capabilities`, `/api/auth/me`, `/api/sessions/<sid>` | All workers |
+| `GET` | `/api/groups/<gid>`, `/api/groups/<gid>/events`, `/api/groups/<gid>/health` | Group assigned |
+| `POST` | `/api/groups/<gid>/events` | Group assigned and JSON `session_id` is an integer equal to `<sid>` |
+
+Other authenticated operations, including WebSocket upgrades, return
+`403 forbidden`. Reissuing a token invalidates the previous one. Orbit
+revokes worker tokens on session exit or discard, batch completion, role
+or group change, and daemon shutdown. This provides defense in depth for
+sandboxed workers. It provides no OS or container isolation between
+unsandboxed processes with the same UID.
 
 ### Role Permissions
 
@@ -214,8 +247,8 @@ class SessionBackend(Protocol):
 | `GET` health/accounts/projects/sessions/groups/events | Allowed | Allowed | Allowed |
 | `WS /ws/sessions/<id>` receive snapshot + live output/state/exit | Allowed | Allowed | Allowed |
 | `WS /ws/sessions/<id>` send PTY input or `resize` | Rejected (`error` frame `read_only`) | Allowed | Allowed |
-| Mutating HTTP routes (`POST`/`PATCH`/`DELETE`) | `403 forbidden` | Allowed | Allowed |
-| Host-sensitive routes (Chrome login, `~/.gemini` settings/hooks, token rotation) | `403 forbidden` | `403 forbidden` | Allowed |
+| Remote mutations outside `/api/auth/` (`POST`/`PATCH`/`DELETE`) | `403 forbidden` | Allowed | Allowed |
+| Host-only operations including `POST /api/auth/revoke-all` | `403` | `403 loopback_only` | Allowed |
 
 ---
 
@@ -244,7 +277,7 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. The request
   - Response `200`:
     ```json
     {
-      "version": "0.16.0",
+      "version": "0.16.1",
       "daemon_id": "0123456789abcdef0123456789abcdef",
       "bind_mode": "loopback",
       "auth_required": false,
@@ -253,9 +286,9 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. The request
       "uptime_seconds": 41
     }
     ```
-- **`POST /api/auth/pair`** *(exempt from auth requirement; rate-limited)*
+- **`POST /api/auth/pair`** *(public, rate-limited)*
   - Request: `{"token": "..."}`
-  - Response `200` (+ `Set-Cookie: orbit_session=...; HttpOnly; SameSite=Strict; Path=/`):
+  - Response `200` sets `Set-Cookie: orbit_session=...; HttpOnly; SameSite=Strict; Path=/` with `; Secure` appended over TLS.
     ```json
     {"authenticated": true, "role": "controller", "expires_at": 1766812800}
     ```
@@ -264,6 +297,9 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. The request
   - Response `200`: `{"authenticated": true, "role": "controller", "loopback": true, "expires_at": null}`
 - **`POST /api/auth/logout`**
   - Clears `orbit_session` cookie and invalidates session token. Response `204`.
+- **`POST /api/auth/revoke-all`** *(loopback controller only, subject to the Origin check)*
+  - Revokes all browser sessions. Closes every non-loopback WebSocket and any loopback WebSocket belonging to a revoked session. Preserves `local_token`, worker tokens and pairing tokens.
+  - Response `200` returns integer counts, for example `{"revoked_sessions": 2, "closed_websockets": 3}`.
 
 #### Accounts (read-only)
 - **`GET /api/accounts`**
@@ -390,8 +426,9 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. The request
     ```
 - **`GET /api/groups/<id>/events`** (query: optional `after_id=<int>&limit=<int>`)
   - Response `200`: `{"events": [GroupEvent, ...]}`
-- **`POST /api/groups/<id>/events`** *(controller)*
-  - Request: `{"kind": "board", "summary": "Search tests passed.", "session_id": null}`
+- **`POST /api/groups/<id>/events`** *(controller or [worker in this group](#worker-tokens))*
+  - Request: `{"kind": "board", "summary": "Search tests passed.", "session_id": 7}`
+  - Controllers may use `null`. Workers must supply their own integer `session_id` or receive `403 forbidden`.
   - Response `201`: `{"event": GroupEvent}`
 
 #### Forgejo, Gitea & Worktrees
@@ -475,7 +512,7 @@ Offline [Git remote inspection](#offline-git-remotes) works with any provider.
 Standard RFC 6455 WebSocket upgrade over the same HTTP/HTTPS port.
 
 ### Upgrade & Auth
-- Authenticate **before** returning `101 Switching Protocols`, using `orbit_session` cookie or `Authorization: Bearer <token>` (or implicit loopback controller when not `--require-auth`).
+- Authenticate **before** returning `101 Switching Protocols` using the `orbit_session` cookie, `Authorization: Bearer <token>` or implicit loopback controller access when `auth.required=False`. Only controllers and observers may upgrade.
 - Reject unauthenticated requests with HTTP `401`, invalid `Origin` with HTTP `403`, unknown session ID with HTTP `404`.
 
 ### Frame Convention
@@ -523,7 +560,7 @@ If the connection role is `"observer"`, incoming binary input frames and `resize
 
 ## 7. `orbit-ctl` CLI Contract
 
-Orbit 0.16.0 offers 31 top-level `orbit-ctl` CLI verbs. `orbit_ctl.py` supports
+Orbit 0.16.1 offers 33 top-level `orbit-ctl` CLI verbs. `orbit_ctl.py` supports
 `python3 -I` and exposes selected REST operations for `agy`, `codex` and
 `shell` groups. To run a structured batch, use **Batch** in
 Workspace or `POST /api/groups/<id>/batch`. There is no standalone
@@ -535,6 +572,10 @@ Environment variables (with CLI flags overriding):
 - `ORBIT_SESSION_ID`
 - `ORBIT_TOKEN` (sent as `Authorization: Bearer <token>` when set)
 
+Codex shared `app-server` tool subshells do not inherit PTY environment
+variables. Workers must pass `--group` and `--session` explicitly on board
+posts. These IDs do not replace authentication.
+
 ### Common subcommands
 
 See the [CLI reference](../skills/orbit/references/cli-reference.md) for the full command list.
@@ -543,7 +584,7 @@ See the [CLI reference](../skills/orbit/references/cli-reference.md) for the ful
 - `send (--session ID | --target all_workers|coordinator) --prompt TEXT [--no-submit]` → `POST /api/sessions/<id>/input` or `POST /api/groups/<id>/dispatch`
 - `status [--group ID] [--project ID]` → `GET /api/groups/<id>` or `GET /api/sessions`
 - `summary --session ID [--lines N]` / `summary --group ID` → fetches session runtime/events (`GET /api/sessions/<id>` / `GET /api/groups/<id>/events`)
-- `board [--group ID] [--post TEXT] [--kind board|handoff|summary|info] [--after-id ID]` → `GET` / `POST /api/groups/<id>/events`
+- `board [--group ID] [--session ID] [--post TEXT] [--kind board|handoff|summary|info] [--after-id ID]` → `GET` / `POST /api/groups/<id>/events`
 - `settings [show]` and `settings set [options]` → `GET /api/settings` and `PATCH /api/settings`
 - `git-remotes --project ID [--remote NAME] [--branch NAME]` → `GET /api/projects/<id>/git-remotes`
 - `files list --project ID [--path REL] [--worktree NAME]` → `GET /api/projects/<id>/files`
@@ -687,3 +728,31 @@ of the redacted preview. A NUL byte in the sampled data sets `binary` to
 {"project_id": int, "worktree": str|null, "path": str, "size": int,
  "binary": bool, "truncated": bool, "lines": int, "content": str|null}
 ```
+
+### Opt-in cloud-batch provider (Wave 15 / 0.16.1)
+
+Cloud-batch execution is Coordinator-host only, OFF by default for live
+runs, and dry-run by default. Orbit never stores, forwards, or prints
+cloud credentials.
+
+- **`GET /api/cloud-batch/status`** *(controller or observer)*
+  - Returns `200` with `schema: 1`, `enabled` (bool), `runner_configured` (bool),
+    `snapshot_dir_configured` (bool), redacted `runner_name` (`str|null`), and
+    `limits` (`default_budget_usd: 0.05`, `max_budget_usd: 1.0`,
+    `default_max_gb: 25.0`, `max_gb: 100.0`, `max_tasks: 32`,
+    `default_workers: 3`, `max_workers: 8`, `max_board_summary_chars: 1200`).
+- **`POST /api/groups/<id>/cloud-batch`** *(controller)*
+  - Also reachable via `POST /api/groups/<id>/batch` when `"provider": "cloud"`.
+  - Request fields: `schema` (`1`), `provider` (`"cloud"`), `bucket`
+    (`"free" | "enterprise" | "radar"`), `tasks` (1..32 mappings with `prompt`
+    and optional `id`, `title`, `model`, `kind`), `dry_run` (default `true`),
+    `total_budget_usd` (`0 < x <= 1.0`, default `0.05`), `max_gb`
+    (`0 < x <= 100.0`, default `25.0`), `workers` (`1..8`, default `3`),
+    `post_board` (default `true`), `publish_snapshot` (default `false`),
+    `snapshot_name` (default `"cloud_batch_telemetry"`).
+  - Returns `400` if caps are exceeded or forbidden credential patterns/filenames
+    appear in the request; returns `403` for observers or when `dry_run: false`
+    while live execution is disabled on the host.
+  - Returns `200` with `state` (`"dry_run" | "done" | "error"`), `usage`,
+    `results`, redacted `board_summary` (`<= 1200` chars), `board_event_id`,
+    `telemetry` (`schema: 1`, `kind: "telemetry"`), and `snapshot_published`.

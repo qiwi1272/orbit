@@ -32,6 +32,7 @@ RUNTIME_SPECS = {
             "orbit_lib/orbit_pty.py", "orbit_lib/orbit_exec.py", "orbit_lib/orbit_harnesses.py",
             "orbit_lib/orbit_groups.py", "orbit_lib/orbit_dispatch.py",
             "orbit_lib/orbit_worktrees.py", "orbit_lib/orbit_batch.py",
+            "orbit_lib/orbit_cloud_batch.py",
             "orbit_lib/orbit_recovery.py", "orbit_lib/orbit_search.py",
             "orbit_lib/orbit_portable.py", "orbit_lib/orbit_remotes.py",
             "orbit_lib/orbit_settings.py", "orbit_lib/orbit_files.py",
@@ -57,6 +58,7 @@ RUNTIME_SPECS = {
         "forbidden_imports": (
             "tkinter", "sqlite3", "pty", "orbit_db", "orbit_pty", "orbit_exec", "orbit_auth",
             "orbit_chrome", "orbit_launch", "orbit_checkin", "orbit_settings", "orbit_files",
+            "orbit_cloud_batch",
         ),
     },
     "hub": {
@@ -71,6 +73,7 @@ RUNTIME_SPECS = {
         "forbidden_imports": (
             "tkinter", "sqlite3", "pty", "orbit_db", "orbit_pty", "orbit_exec", "orbit_auth",
             "orbit_ws", "orbit_chrome", "orbit_launch", "orbit_settings", "orbit_files",
+            "orbit_cloud_batch",
         ),
     },
     "accounts": {
@@ -85,7 +88,7 @@ RUNTIME_SPECS = {
         ),
         "forbidden_imports": (
             "orbit_pty", "orbit_exec", "orbit_ws", "orbit_hub", "orbit_workspace",
-            "orbit_settings", "orbit_files",
+            "orbit_settings", "orbit_files", "orbit_cloud_batch",
         ),
     },
 }

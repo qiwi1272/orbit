@@ -1,4 +1,4 @@
-# Orbit 0.16.0 for Linux
+# Orbit 0.16.1 for Linux
 
 Start with [a local shell](../README.md#try-workspace) on Linux with
 Python 3.9 or later. All four [runtimes](runtimes.md) use the Python
@@ -176,7 +176,11 @@ with dynamic RAM-aware concurrency up to 32 (with live host headroom guidance).
 The browser batch uses the project root
 even when interactive workers use separate worktrees. Use independent
 tasks or reduce concurrency to one if they edit the same files. Clear
-**Post to board** to keep result summaries off the shared board.
+**Post to board** to keep result summaries off the shared board. An optional
+**Cloud batch** provider is also available for dry-run planning by default;
+live execution requires Coordinator-host opt-in and enforces hard `$1.00` and
+`100 GB` caps (see
+[orbitd-contract.md](orbitd-contract.md#opt-in-cloud-batch-provider-wave-15--0161)).
 
 Check the group's health bar for pending handoffs. Use **Alt+1** through
 **Alt+9** to select a session, **Alt+D** to focus dispatch and **Alt+S**
@@ -231,9 +235,26 @@ to distinguish new replies from earlier handoffs.
 orbit-ctl spawn --harness codex --role worker --group 1 --worktree
 ```
 
-Workers should post only when instructed and include both IDs explicitly.
-Shared-server shells can lack a session ID. For example, after verifying
-the change, the assigned worker could post the following.
+To enforce [worker permissions](orbitd-contract.md#worker-tokens), start
+the daemon with `--require-auth` or `--lan`. Default loopback mode lets
+local clients act as controllers without a token. When authentication is
+required, Orbit sets `ORBIT_TOKEN` according to the session role.
+
+| Session role | Local CLI access |
+| --- | --- |
+| `standalone` | No token supplied |
+| `coordinator` | Controller access over loopback using `local_token` |
+| `worker` | Per-session loopback token for reading its own session and group and posting to its group's board with its own `session_id` |
+
+Orbit revokes worker tokens on exit, discard, batch completion, role or
+group change, and daemon shutdown. This adds protection for sandboxed
+workers. Unsandboxed processes running as the daemon user still share
+that user's permissions.
+
+Workers should post only when instructed. Codex shared `app-server` tool
+subshells do not inherit the PTY environment. Always pass `--group` and
+`--session` explicitly. These IDs identify the group and author but grant
+no access on their own.
 
 ```sh
 orbit-ctl board --group 1 --session 7 --kind handoff --post "trails.py includes the 10 km boundary. Five tests passed."
@@ -398,13 +419,22 @@ to bypass the VPN for private, non-loopback requests.
 
 Prefer a [loopback SSH forward](remote-dev.md) with pairing enabled.
 For pairing on loopback alone, run `python3 -I orbitd.py --require-auth`.
-For direct access from your own devices on a trusted private LAN,
-use a TLS certificate valid for the host and its private key. Start the
-daemon in a private terminal with no output logging.
+For direct access from your own devices, `--lan` or a non-loopback
+`--host` requires TLS by default. Use a certificate valid for the host
+and trusted by your device. The `--tls-key` must be a regular file owned
+by the daemon user with owner-only permissions (use `0600`). Neither the
+key nor any parent directory may be a symlink. Start the daemon in a
+private terminal with no output logging.
 
 ```sh
 python3 -I orbitd.py --lan --observer-token --tls-cert cert.pem --tls-key key.pem
 ```
+
+The explicit `--allow-insecure-lan` flag permits HTTP while still requiring
+authentication. Plaintext exposes pairing tokens and terminal traffic
+to interception. Orbit sends a Content Security Policy (CSP) on HTTP
+responses and adds HTTP Strict Transport Security (HSTS) for one year
+over TLS.
 
 Open the host's HTTPS address on your device. In the browser's pairing
 dialog, enter the token shown in the private terminal for the intended role.
@@ -413,9 +443,18 @@ An observer can read terminal output, account metadata, project paths,
 diffs and board posts. Use this console only for your own access.
 
 Keep pairing tokens out of commands, environment variables, logs and
-screenshots. The daemon supplies local authorization to the sessions
-it launches when pairing is required. Treat their process environments
-as private. Login and CLI settings remain local to the host.
+screenshots. Keep session environments private. Within a 60-second window,
+5 failures from one IP pause pairing for that IP and 20 failures globally
+pause pairing for everyone. If you receive HTTP `429`, wait for failures
+to expire before retrying. Orbit treats IPv4-mapped IPv6 addresses as
+IPv4 and binds each non-loopback browser cookie to the pairing IP. Pair
+again if your device's IP changes.
+
+To sign out all browsers, send `POST /api/auth/revoke-all` as a controller
+over loopback. Orbit closes all non-loopback WebSockets and any WebSockets
+owned by revoked sessions. The coordinator's `local_token`, worker tokens
+and pairing tokens remain valid. Login and CLI settings remain local to
+the host.
 
 ## Desktop panel
 

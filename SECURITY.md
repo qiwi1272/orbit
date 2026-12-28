@@ -18,17 +18,44 @@ controller can run shell commands as the daemon user. An observer can
 read terminal output, account metadata, project paths, diffs and board
 posts. Keep the listener private and never expose it through a public proxy.
 
-For pairing on the host, start `orbitd.py` with `--require-auth`. For your
-own devices on a private LAN, use the [TLS setup](docs/guide.md#personal-lan-access).
-The daemon reports a directory path. Keep all three credential files private.
-Their contents grant access while that daemon runs. A normal shutdown removes
-the directory. A crash can leave files behind. A new daemon generates fresh
-credentials.
+Use `--require-auth` for pairing on loopback. Treat the LAN as untrusted.
+With `--lan` or a non-loopback `--host`, [TLS](docs/guide.md#personal-lan-access)
+is required by default. Supply `--tls-cert` and `--tls-key`. The key must
+be a regular file owned by the daemon user with owner-only permissions
+(`0600`) and no symlinks in its path. The explicit `--allow-insecure-lan`
+override permits plaintext and can expose credentials and terminal traffic.
+HTTP responses include a Content Security Policy (CSP). TLS responses
+also include HSTS for one year.
 
-Workers run as your Linux user. A Git worktree separates edits but gives
-no additional process or filesystem isolation. Use trusted projects, CLIs
-and shell commands. Keep secrets out of prompts, board posts and session
-titles. Review logs, snapshots and diagnostics before sharing.
+Keep the terminal displaying pairing tokens private. Orbit limits pairing
+failures to 5 per IP and 20 globally in any 60 seconds. It treats IPv4-mapped
+IPv6 addresses as IPv4 and binds non-loopback browser sessions to the
+pairing IP.
+
+To sign out all browsers, a loopback controller can send
+`POST /api/auth/revoke-all`. This closes all non-loopback WebSockets and
+any belonging to revoked sessions. Pairing tokens, the controller's
+`local_token` and worker tokens remain valid.
+
+## Worker access
+
+Enable `--require-auth` or `--lan` to enforce worker permissions. With
+default loopback access, a process can omit its token and get controller
+access. When authentication is required, `standalone` receives no
+`ORBIT_TOKEN`, `coordinator` receives the loopback `local_token`, and
+`worker` receives a [per-session loopback token](docs/orbitd-contract.md#worker-tokens).
+Workers can read their own session and group and post to that group's
+board with their own `session_id`. Orbit revokes the token on session exit
+or discard, batch completion, role or group change, or daemon shutdown.
+For [board posts](docs/guide.md#coordination-cli), always pass `--group`
+and `--session` explicitly. Codex shared `app-server` tool subshells do
+not inherit the PTY environment.
+
+These limits provide defense in depth for sandboxed workers. Neither
+token scopes nor Git worktrees provide OS or container isolation for
+unsandboxed processes running under the same UID. Use trusted projects,
+CLIs and shell commands. Keep secrets out of prompts, board posts and
+session titles. Review logs, snapshots and diagnostics before sharing.
 
 ## Reporting
 

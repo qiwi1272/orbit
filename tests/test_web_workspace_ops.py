@@ -1,4 +1,5 @@
 """Offline workspace controls, using Orbit's DOM and request interfaces."""
+import os
 from pathlib import Path
 import re
 import shutil
@@ -10,6 +11,13 @@ ROOT = Path(__file__).resolve().parents[1]
 JS = ROOT / "web/workspace_ops.js"
 CSS = ROOT / "web/workspace_ops.css"
 NODE = shutil.which("node")
+NODE_ENV = os.environ.copy()
+if not NODE:
+    codium = Path(shutil.which("codium") or "/usr/share/codium/bin/codium").resolve()
+    binary = codium.parent.parent / "codium"
+    if binary.is_file() and os.access(binary, os.X_OK):
+        NODE = str(binary)
+        NODE_ENV["ELECTRON_RUN_AS_NODE"] = "1"
 
 
 class WorkspaceAssets(unittest.TestCase):
@@ -19,12 +27,13 @@ class WorkspaceAssets(unittest.TestCase):
                 self.assertTrue(path.is_file())
                 source = path.read_text(encoding="utf-8")
                 self.assertTrue(source.strip())
-                self.assertNotRegex(source, r"(?i)\b(?:(?:inner|outer)HTML|insertAdjacentHTML|document\s*\.\s*write(?:ln)?)\b")
+                self.assertNotRegex(source, r"(?i)\b(?:(?:inner|outer)HTML|insertAdjacentHTML|"
+                                            r"""document\s*(?:\??\.\s*|\[\s*['"])write(?:ln)?|srcdoc)\b""")
                 self.assertNotRegex(source, r"(?i)\b(?:https?|wss?|ftp):|//[^\s/]|@import\b")
 
     @unittest.skipUnless(NODE, "Node.js is unavailable")
     def test_javascript_syntax(self):
-        result = subprocess.run([NODE, "--check", "web/workspace_ops.js"], cwd=ROOT,
+        result = subprocess.run([NODE, "--check", "web/workspace_ops.js"], cwd=ROOT, env=NODE_ENV,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -33,7 +42,8 @@ class WorkspaceAssets(unittest.TestCase):
         css = CSS.read_text(encoding="utf-8")
         for factory in ("createHealthBar", "createBatchModal", "createDoctorModal", "createWorktreePruneBar"):
             self.assertRegex(js, rf"\bexport\s+function\s+{factory}\s*\(")
-        for selector in (".health-bar", ".batch-modal", ".batch-capacity.ops-warn", ".doctor-modal", ".prune-bar"):
+        for selector in (".health-bar", ".batch-modal", ".batch-capacity.ops-warn", ".batch-cloud",
+                         ".batch-cloud-summary", ".doctor-modal", ".prune-bar"):
             self.assertIn(selector, css)
 
     def test_routes_match_daemon_contract(self):
@@ -45,6 +55,7 @@ class WorkspaceAssets(unittest.TestCase):
         normalized = {re.sub(r"\$\{[^}]+\}", "<id>", p.split("?", 1)[0]) for p in paths}
         self.assertTrue(normalized.issubset(allowed))
         self.assertEqual(normalized, {
+            "/api/cloud-batch/status",
             "/api/doctor",
             "/api/groups/<id>/batch",
             "/api/groups/<id>/health",
@@ -89,11 +100,25 @@ class WorkspaceBehavior(unittest.TestCase):
             const helpers = {node, button, icon: () => node("svg"), request, writable: () => controller};
             const batch = () => createBatchModal({...helpers, group: {id: 7},
               onComplete: data => completed.push(data)}).element;
+            const cloudCall = ["GET", "/api/cloud-batch/status", undefined];
+            const switchProvider = (form, value) => {
+              const provider = field(form, "provider");
+              provider.value = value;
+              return provider.onchange();
+            };
+            const ready = {enabled: true, runner_configured: true, snapshot_dir_configured: true};
+            const cloudResult = {
+              provider: "cloud", state: "dry_run", dry_run: true, bucket: "free",
+              usage: {spent_usd: 0, scanned_gb: 0, estimated_usd: 0.003},
+              caps: {total_budget_usd: 0.05, max_gb: 25},
+              board_summary: "<b>Board summary</b>",
+              results: [{id: "<i>one</i>", state: "dry_run", summary: "<strong>Planned</strong>"}]
+            };
             const submit = el => el.onsubmit({preventDefault() {}});
             const prune = () => createWorktreePruneBar({...helpers, projectId: 8,
               onPruned: data => completed.push(data)});
         """
-        result = subprocess.run([NODE, "--input-type=module"], cwd=ROOT, input=helpers + script,
+        result = subprocess.run([NODE, "--input-type=module"], cwd=ROOT, env=NODE_ENV, input=helpers + script,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -370,6 +395,231 @@ class WorkspaceBehavior(unittest.TestCase):
             await submit(form);
             assert.equal(info.textContent, "Batch results unavailable. Check group activity before retrying.");
             assert.ok(!action(form, "Run batch").disabled);
+        """)
+
+    def test_batch_provider_defaults_and_cloud_dry_run(self):
+        self.run_module(r"""
+            const form = batch(), provider = field(form, "provider");
+            const cloud = all(form).find(el => el.className === "batch-cloud");
+            const hint = all(form).find(el => el.className === "batch-cloud-status");
+            const limit = field(form, "max_concurrency");
+            assert.equal(provider.value, "local");
+            assert.deepEqual(provider.children.map(opt => [opt.value, opt.textContent]),
+              [["local", "Local CLI"], ["cloud", "Cloud batch"]]);
+            assert.ok(cloud.hidden && hint.hidden && !form.noValidate);
+            assert.ok(tags(cloud, "input").every(el => el.disabled));
+            assert.deepEqual(calls, [sharedCall]);
+            field(form, "title").value = "  Review  ";
+            field(form, "prompt").value = "Check\nchanges";
+            field(form, "effort").value = "high";
+            limit.value = "7";
+            response = {enabled: false, runner_configured: false, snapshot_dir_configured: false};
+            await switchProvider(form, "cloud");
+            assert.deepEqual(calls, [sharedCall, cloudCall]);
+            assert.ok(!cloud.hidden && !hint.hidden && limit.disabled && form.noValidate);
+            assert.ok(all(form).find(el => el.className === "batch-capacity").hidden);
+            assert.match(text(hint), /Dry-run only.*\$1\.00 USD \/ 100 GB/);
+            for (const name of ["harness", "effort", "max_concurrency"]) {
+              const control = field(form, name);
+              assert.ok(control.disabled && tags(form, "label").find(el => el.children.includes(control)).hidden);
+            }
+            const bucket = field(form, "bucket");
+            assert.equal(bucket.value, "free");
+            assert.deepEqual(bucket.children.map(opt => opt.value), ["free", "enterprise", "radar"]);
+            for (const [name, ...expected] of [
+              ["total_budget_usd", "0.05", 0.001, 1, 0.01],
+              ["max_gb", "25", 0.1, 100, 0.5], ["workers", "3", 1, 8, 1]
+            ]) {
+              const input = field(form, name);
+              assert.deepEqual([input.value, input.min, input.max, input.step], expected);
+              assert.ok(!input.disabled);
+            }
+            const dry = field(form, "dry_run"), publish = field(form, "publish_snapshot");
+            assert.ok(dry.checked && dry.disabled && !publish.checked && publish.disabled);
+            response = cloudResult;
+            await submit(form);
+            assert.deepEqual(calls[2], ["POST", "/api/groups/7/batch", {
+              provider: "cloud", schema: 1, bucket: "free", tasks: [{title: "Review", prompt: "Check\nchanges"}],
+              dry_run: true, total_budget_usd: 0.05, max_gb: 25, workers: 3, post_board: true, publish_snapshot: false
+            }]);
+            assert.deepEqual(completed, [cloudResult]);
+            const results = all(form).find(el => el.className === "batch-results");
+            assert.match(text(results), /Dry run.*Bucket free.*Spend \$0\.00 \/ \$0\.05.*Scan 0 \/ 25 GB.*Estimate \$0\.003/);
+            assert.doesNotMatch(text(results), /Session|Exit code/);
+            assert.equal(tags(results, "article").length, 1);
+            assert.equal(tags(results, "code")[0].textContent, cloudResult.results[0].id);
+            assert.deepEqual(tags(results, "pre").map(el => el.textContent),
+              [cloudResult.board_summary, cloudResult.results[0].summary]);
+            assert.ok(tags(results, "pre").every(el => el.children.length === 0));
+
+            await switchProvider(form, "local");
+            assert.ok(cloud.hidden && hint.hidden && !form.noValidate && !limit.disabled);
+            assert.equal(results.children.length, 0);
+            assert.ok(!field(form, "effort").disabled);
+            response = {results: [{state: "done"}]};
+            await submit(form);
+            assert.deepEqual(calls.slice(3), [["POST", "/api/groups/7/batch", {
+              tasks: [{harness: "codex", title: "Review", prompt: "Check\nchanges", effort: "high"}],
+              max_concurrency: 7, post_board: true
+            }]]);
+        """)
+
+    def test_cloud_status_unavailable_or_disabled_forces_dry_run(self):
+        self.run_module("""
+            for (const status of [Error("404 private detail"), Promise.reject(Error("private detail")),
+                                  undefined, {...ready, enabled: false, snapshot_dir_configured: false},
+                                  {enabled: "true", runner_configured: true}, {enabled: true, runner_configured: false}]) {
+              const form = batch();
+              response = status;
+              await switchProvider(form, "cloud");
+              assert.match(text(form), /Dry-run only/);
+              assert.doesNotMatch(text(form), /private detail/);
+              const dry = field(form, "dry_run"), publish = field(form, "publish_snapshot");
+              assert.ok(dry.disabled && dry.checked && publish.disabled);
+              dry.checked = false;
+              publish.checked = true;
+              field(form, "prompt").value = "Check";
+              response = cloudResult;
+              await submit(form);
+              assert.equal(calls.at(-1)[2].dry_run, true);
+              assert.equal(calls.at(-1)[2].publish_snapshot, false);
+              assert.match(text(form), /Dry run complete/);
+            }
+        """)
+
+    def test_cloud_caps_and_live_submission(self):
+        self.run_module(r"""
+            const form = batch();
+            response = ready;
+            await switchProvider(form, "cloud");
+            assert.match(text(form), /Live runner ready/);
+            const dry = field(form, "dry_run"), publish = field(form, "publish_snapshot");
+            assert.ok(dry.checked && !dry.disabled && !publish.checked && !publish.disabled);
+            field(form, "prompt").value = "  ";
+            await submit(form);
+            assert.match(text(form), /Enter a prompt/);
+            field(form, "prompt").value = "Review";
+            for (const [name, invalid, max] of [
+              ["bucket", ["unknown"], "enterprise"],
+              ["total_budget_usd", ["", "NaN", "0", "0.0001", "1.001"], "1.00"],
+              ["max_gb", ["", "0", "0.01", "100.01", "Infinity"], "100"],
+              ["workers", ["", "0", "1.5", "9"], "8"]
+            ]) {
+              for (const value of invalid) {
+                field(form, name).value = value;
+                await submit(form);
+                assert.match(text(form), /Choose a/);
+              }
+              field(form, name).value = max;
+            }
+            assert.deepEqual(calls, [sharedCall, cloudCall]);
+            dry.checked = false;
+            dry.onchange();
+            assert.equal(action(form, "Run live batch").type, "submit");
+            publish.checked = true;
+            field(form, "post_board").checked = false;
+            let finish;
+            response = new Promise(resolve => finish = resolve);
+            const pending = submit(form);
+            assert.deepEqual(calls.at(-1), ["POST", "/api/groups/7/batch", {
+              provider: "cloud", schema: 1, bucket: "enterprise", tasks: [{title: "", prompt: "Review"}],
+              dry_run: false, total_budget_usd: 1, max_gb: 100, workers: 8, post_board: false, publish_snapshot: true
+            }]);
+            for (const name of ["provider", "bucket", "workers", "dry_run", "publish_snapshot"])
+              assert.ok(field(form, name).disabled);
+            await submit(form);
+            assert.equal(calls.length, 3);
+            finish({...cloudResult, dry_run: false, state: "error", bucket: "enterprise",
+              caps: {total_budget_usd: 1, max_gb: 100}, usage: {spent_usd: 0.12, scanned_gb: 1.5},
+              snapshot_published: true, results: [{id: "review", state: "error", summary: "Failed"}]});
+            await pending;
+            assert.match(text(form), /Cloud batch failed.*Live.*Bucket enterprise.*Spend \$0\.12 \/ \$1\.00.*Scan 1\.5 \/ 100 GB/);
+            assert.match(text(form), /Telemetry published.*error.*review.*Failed/);
+            assert.ok(!dry.disabled && !publish.disabled);
+            controller = false;
+            await submit(form);
+            assert.equal(calls.length, 3);
+        """)
+
+    def test_cloud_task_cap_preserves_local_drafts(self):
+        self.run_module("""
+            const form = batch(), add = action(form, "Add task"), run = action(form, "Run batch");
+            for (let i = 1; i < 33; i++) add.onclick();
+            tags(form, "textarea").forEach((input, i) => input.value = "Task " + i);
+            response = ready;
+            await switchProvider(form, "cloud");
+            assert.ok(add.disabled && run.disabled);
+            assert.match(text(form), /33 \\/ 32.*Remove/);
+            await submit(form);
+            assert.deepEqual(calls, [sharedCall, cloudCall]);
+            await switchProvider(form, "local");
+            assert.ok(!add.disabled && !run.disabled);
+            assert.equal(tags(form, "textarea")[32].value, "Task 32");
+            await switchProvider(form, "cloud");
+            action(form, "Remove").onclick();
+            action(form, "Remove").onclick();
+            assert.ok(!add.disabled);
+            add.onclick();
+            add.onclick();
+            assert.equal(tags(form, "fieldset").length, 32);
+            assert.ok(add.disabled && !run.disabled);
+            assert.ok(field(tags(form, "fieldset")[31], "harness").disabled);
+            tags(form, "textarea")[31].value = "Last";
+            response = {...cloudResult, results: Array(32).fill(cloudResult.results[0])};
+            await submit(form);
+            const tasks = calls.at(-1)[2].tasks;
+            assert.equal(tasks.length, 32);
+            assert.deepEqual(tasks[31], {title: "", prompt: "Last"});
+            assert.equal(tags(form, "article").length, 32);
+        """)
+
+    def test_cloud_status_race_and_reentry_reset_live_opt_in(self):
+        self.run_module("""
+            const form = batch(), dry = field(form, "dry_run"), publish = field(form, "publish_snapshot");
+            let resolve;
+            response = new Promise(done => resolve = done);
+            const stale = switchProvider(form, "cloud");
+            assert.ok(dry.checked && dry.disabled && publish.disabled);
+            await switchProvider(form, "local");
+            response = {enabled: false, snapshot_dir_configured: true};
+            await switchProvider(form, "cloud");
+            resolve(ready);
+            await stale;
+            assert.ok(dry.checked && dry.disabled && !publish.disabled);
+            await switchProvider(form, "local");
+            response = ready;
+            await switchProvider(form, "cloud");
+            dry.checked = false;
+            publish.checked = true;
+            await switchProvider(form, "local");
+            await switchProvider(form, "cloud");
+            assert.ok(dry.checked && !publish.checked);
+        """)
+
+    def test_cloud_status_arrives_during_dry_run_at_lower_limits(self):
+        self.run_module("""
+            const form = batch();
+            let statusReady, batchDone;
+            response = new Promise(resolve => statusReady = resolve);
+            const checking = switchProvider(form, "cloud");
+            field(form, "bucket").value = "radar";
+            field(form, "prompt").value = "Check";
+            field(form, "total_budget_usd").value = "0.001";
+            field(form, "max_gb").value = "0.1";
+            field(form, "workers").value = "1";
+            response = new Promise(resolve => batchDone = resolve);
+            const pending = submit(form);
+            statusReady(ready);
+            await checking;
+            assert.ok(field(form, "dry_run").disabled && field(form, "publish_snapshot").disabled);
+            assert.deepEqual(calls.at(-1), ["POST", "/api/groups/7/batch", {
+              provider: "cloud", schema: 1, bucket: "radar", tasks: [{title: "", prompt: "Check"}],
+              dry_run: true, total_budget_usd: 0.001, max_gb: 0.1, workers: 1, post_board: true, publish_snapshot: false
+            }]);
+            batchDone({...cloudResult, bucket: "radar", caps: {total_budget_usd: 0.001, max_gb: 0.1}});
+            await pending;
+            assert.ok(!field(form, "dry_run").disabled && field(form, "dry_run").checked);
+            assert.ok(text(form).includes("Spend $0.00 / $0.001"));
         """)
 
     def test_observer_cannot_submit_or_prune(self):

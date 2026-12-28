@@ -80,7 +80,8 @@ class ViewerConfigTests(unittest.TestCase):
 
     def test_recursive_redaction_preserves_safe_data_and_input(self):
         keys = ("accessToken", "client_SECRET", "password", "PRIVATE_KEY", "Authorization",
-                "Set-Cookie", "mNemonic", "wallet_seed_phrase")
+                "Set-Cookie", "mNemonic", "wallet_seed_phrase", "API_KEY", "apiKey",
+                "service-api-key", "Api Key")
         secrets = {key: {"nested": PRIVATE} for key in keys}
         source = {"rows": [secrets, [HEX, "0x" + HEX, HEX + "ab", "id=" + HEX + "!"]],
                   "safe": [HEX[:63], 0, 3.5, True, None], HEX: "label"}
@@ -91,6 +92,20 @@ class ViewerConfigTests(unittest.TestCase):
         self.assertEqual(result[HIDDEN], "label")
         self.assertNotIn(PRIVATE, json.dumps(result))
         self.assertEqual(source["rows"][0]["password"]["nested"], PRIVATE)
+
+    def test_token_strings_in_free_text_and_keys(self):
+        tokens = ["AIza" + "a_9-" * 5, "ghp_" + "A9" * 5,
+                  "github_pat_" + "a_" * 5, "sk-" + "_-0b" * 5]
+        text = " / ".join(tokens)
+        source = {"metrics": [{"note": "prefix " + text + "!"}],
+                  "safe": [token[:-1] for token in tokens],
+                  "label " + tokens[0]: "ok", "api_key " + tokens[1]: PRIVATE}
+        clean = viewer.redact_value(source)
+        self.assertEqual(clean, {
+            "metrics": [{"note": "prefix " + " / ".join([HIDDEN] * 4) + "!"}],
+            "safe": source["safe"], "label " + HIDDEN: "ok", "api_key " + HIDDEN: HIDDEN,
+        })
+        self.assertEqual(source["metrics"][0]["note"], "prefix " + text + "!")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -149,6 +164,7 @@ class ViewerTests(unittest.TestCase):
             },
         }
         summary = self.client.summary(force=True)
+        self.assertNotIn("sources", summary)
         self.assertTrue(summary["reachable"])
         self.assertIsNone(summary["error"])
         self.assertEqual(summary["hosts"], [{
@@ -163,6 +179,26 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(by_name["l1"]["details"], {"token": HIDDEN})
         self.assertEqual(by_name["hl"]["state"], "ok")
         self.assertNotIn(PRIVATE, json.dumps(summary))
+
+    def test_separate_sources_preserve_keys_and_redaction_in_cache(self):
+        self.server.body = {
+            "hosts": {"dev": "ok"}, "venues": {"desk": "ready"},
+            "sources": {"budget": {"name": "Daily", "api_key": PRIVATE,
+                                   "metrics": [{"note": "ref " + "sk-" + "x" * 21}]}},
+        }
+        client = viewer.LanViewerClient(self.url, separate_sources=True)
+        summary = client.summary()
+        self.assertEqual(summary["venues"], [{"name": "desk", "state": "ready", "details": {}}])
+        expected = {"budget": {"name": "Daily", "api_key": HIDDEN,
+                               "metrics": [{"note": "ref [redacted]"}]}}
+        self.assertEqual(summary["sources"], expected)
+        summary["sources"]["budget"].clear()
+        self.assertEqual(client.summary()["sources"], expected)
+        self.assertEqual(self.server.paths, ["/status.json"])
+        self.server.status = 503
+        failed = client.summary(force=True)
+        self.assert_safe_failure(failed)
+        self.assertEqual(failed["sources"], {})
 
     def test_map_payload_no_proxy_or_loopback_exclusion(self):
         self.server.body = {

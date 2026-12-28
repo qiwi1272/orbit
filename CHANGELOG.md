@@ -1,5 +1,57 @@
 # Changes
 
+## 0.16.1 · 2026-12-28
+
+**Waves 15 & 15.1** add opt-in Coordinator-host cloud-batch execution (dry-run
+by default, hard budget/scan ceilings, zero credentials in Orbit), merge live
+LAN viewer status with atomic local snapshots on the Fleet Hub, and harden LAN
+transport, pairing, session revocation, worker token scoping, and module
+shadowing diagnostics.
+
+- **LAN-distrust & worker-scope hardening (Wave 15.1):**
+  - Refused plaintext `--lan` / non-loopback binds by default in `orbitd.py`
+    unless `--tls-cert` and `--tls-key` (validated as a regular owner-only
+    `0600` file pinned via `O_NOFOLLOW`) are supplied, or `--allow-insecure-lan`
+    is explicitly opted in. Added strict `Content-Security-Policy` headers on
+    all responses and `Strict-Transport-Security` when TLS is active.
+  - Added a global pairing failure window (`20/60s`) alongside the bounded
+    per-IP `5/60s` window, IPv4-mapped IPv6 peer normalization, IP-bound
+    non-loopback browser cookies (keeping loopback sessions unbound across
+    `127.0.0.1`/`::1`), and loopback-only `POST /api/auth/revoke-all` to
+    revoke all browser sessions and close non-loopback WebSockets without
+    restarting `orbitd`.
+  - Cryptographically scoped child `ORBIT_TOKEN` by role when `--require-auth`
+    or `--lan` is active: `standalone` receives no token, `coordinator`
+    receives loopback `local_token`, and `worker` receives a per-session
+    loopback token limited to own session/group reads and own `session_id`
+    board posts (revoked on exit, discard, spawn failure, batch completion,
+    role/group `PATCH`, and daemon shutdown).
+  - Added read-only `module_shadowing` check in `orbit_lib/orbit_doctor.py` to
+    detect stale top-level `orbit_*.py` files shadowing `orbit_lib/` modules.
+- Added `orbit_lib/orbit_cloud_batch.py`, `GET /api/cloud-batch/status`,
+  `POST /api/groups/<id>/cloud-batch`, and `provider: "cloud"` support on
+  `POST /api/groups/<id>/batch` (plus `cloud_batch` in `GET /api/capabilities`
+  and extended Workspace proxy timeout on `/api/groups/<id>/cloud-batch`).
+  Live execution is OFF by default and requires an explicitly configured
+  Coordinator-host runner; dry-run offline planning works with zero network
+  access. Hard ceilings enforce `<= $1.00` USD (`$0.05` default) and
+  `<= 100 GB` (`25 GB` default), reject forbidden credential patterns, and
+  emit redacted `<= 1200`-char board summaries plus `schema: 1` hub telemetry
+  snapshots.
+- Extended the Workspace Batch modal (`web/workspace_ops.{js,css}`) with a
+  **Provider** selector (`Local CLI` default vs `Cloud batch`) exposing
+  bucket, budget, scan, worker, dry-run, and hub-telemetry controls with
+  live-disabled host guards.
+- Added `orbit-ctl cloud-batch [status|run]` and `orbit-ctl hub-publish`
+  plus updated `skills/orbit/` documentation.
+- Updated `orbit_hub.py` so `--lan-viewer-url` and `--snapshot-dir` can be
+  used together (merging live viewer hosts/venues with atomic `0600`
+  `os.replace` local snapshots, keeping local sources visible even when the
+  viewer is unreachable), added `--publish-snapshot DIR NAME [--input FILE]`
+  CLI publishing, enriched Telemetry cards with optional metric notes and
+  source timestamps/summaries, and hardened `api_key` / token-prefix
+  redaction in `orbit_lib/orbit_lan_viewer.py`.
+
 ## 0.16.0 · 2026-12-28
 
 **Waves 13, 14 and 14.1** bring daemon settings, Git comparisons and file

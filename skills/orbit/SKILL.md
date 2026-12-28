@@ -80,6 +80,7 @@ requests.
 | `orbit-ctl remotes` | Manage profiles or print an SSH forward. |
 | `orbit-ctl status` | Inspect sessions and group membership. |
 | `orbit-ctl summary` | Read one session or the group's full event history. |
+| `orbit-ctl cloud-batch` | Check runner status or submit a group manifest. Runs are dry unless you pass `--live`. |
 | `orbit-ctl spawn` | Start a harness in a project or group. |
 | `orbit-ctl send` | Deliver input to a session or group target. |
 | `orbit-ctl board` | Read events or post a message. |
@@ -88,6 +89,7 @@ requests.
 | `orbit-ctl tail` | Inspect recent terminal output privately. |
 | `orbit-ctl digest` | Collect recent handoffs, summaries and errors. |
 | `orbit-ctl snapshot` | Produce a Markdown group handoff. |
+| `orbit-ctl hub-publish` | Write one redacted JSON source atomically to a local hub snapshot directory. |
 | `orbit-ctl search` | Find projects, groups, sessions and events. |
 | `orbit-ctl log` | Read a cleaned, redacted buffer excerpt. |
 | `orbit-ctl timeline` | Trace group activity and handoff counts. |

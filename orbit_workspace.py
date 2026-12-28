@@ -60,7 +60,7 @@ MAX_IMPORT_BODY = 9 * 1024 * 1024
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 _WEB_ROOT = Path(__file__).resolve().with_name("web")
 _ROUTE = re.compile(r"/d/([^/]+)(/api/.+|/ws/sessions/[0-9]+)")
-_LONG_API = re.compile(r"^/api/groups/[0-9]+/batch$")
+_LONG_API = re.compile(r"^/api/groups/[0-9]+/(?:cloud-)?batch$")
 _SECURITY = ("Cache-Control: no-store", "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY")
 
 
@@ -380,7 +380,7 @@ class WorkspaceServer:
         if probe:
             rows = await asyncio.gather(*(self._probe(profile) for profile in profiles))
         else:
-            result["version"] = "0.16.0"
+            result["version"] = "0.16.1"
             rows = orbit_lan_viewer.redact_value(list(profiles))
         for profile, row in zip(profiles, rows):
             loopback = is_loopback_url(profile["url"])

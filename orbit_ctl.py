@@ -6,6 +6,7 @@ import argparse
 import http.client
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -44,6 +45,7 @@ def sibling(name):
 
 groups = sibling("orbit_groups")
 DEFAULT_URL = "http://127.0.0.1:4780"
+_MAX_JSON_INPUT = 256 * 1024
 _SETTING_FIELDS = (
     "forgejo_url", "forgejo_repos", "forgejo_provider", "forgejo_token_path",
     "use_mullvad_exclude", "lan_viewer_url", "default_harness", "default_codex_profile",
@@ -78,7 +80,8 @@ class Client:
         self._token = token
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
-    def request(self, path: str, body: dict | None = None, *, method: str | None = None) -> dict:
+    def request(self, path: str, body: dict | None = None, *, method: str | None = None,
+                timeout: float = 15) -> dict:
         data = None
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -92,7 +95,7 @@ class Client:
         if self._token:
             request.add_unredirected_header("Authorization", "Bearer " + self._token)
         try:
-            with self._opener.open(request, timeout=15) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 if getattr(response, "status", None) == 204:
                     return {}
                 result = json.load(response)
@@ -248,6 +251,30 @@ def build_parser() -> argparse.ArgumentParser:
 
     lan = command("lan", "show cached read-only LAN status viewer summary")
     lan.add_argument("--refresh", action="store_true", help="bypass cache TTL")
+
+    cloud = command("cloud-batch", "check cloud runner status or submit a group batch")
+    cloud_actions = cloud.add_subparsers(dest="action", required=True)
+    command("status", "show live runner availability and limits", parent=cloud_actions)
+    batch = command("run", "submit a manifest to --group ID (dry run by default)", parent=cloud_actions,
+                    description="Pass --group ID explicitly. Only --live requests billable execution.")
+    batch.add_argument("--manifest", type=Path, required=True, metavar="FILE",
+                       help="JSON task list or object with tasks (up to 256 KiB)")
+    batch.add_argument("--bucket", choices=("free", "enterprise", "radar"), default="free")
+    batch.add_argument("--budget-usd", type=float, default=0.05, help="total USD cap (default 0.05, max 1)")
+    batch.add_argument("--max-gb", type=float, default=25.0, help="scan cap in GB (default 25, max 100)")
+    batch.add_argument("--workers", type=int, default=3, help="parallel workers (1-8, default 3)")
+    batch.add_argument("--live", action="store_true", help="request billable execution on an enabled host")
+    batch.add_argument("--no-board", dest="post_board", action="store_false", help="skip the board summary")
+    batch.add_argument("--publish-snapshot", action="store_true", help="publish telemetry on the daemon host")
+    batch.add_argument("--snapshot-name", default="cloud_batch_telemetry", metavar="NAME")
+
+    publish = commands.add_parser("hub-publish", allow_abbrev=False,
+                                  help="atomically publish a local hub snapshot without contacting orbitd")
+    publish.add_argument("--snapshot-dir", type=Path, required=True, metavar="DIR")
+    publish.add_argument("--name", required=True, help="snapshot stem without the .json extension")
+    publish.add_argument("--input", type=Path, metavar="FILE", help="JSON object (default stdin, up to 256 KiB)")
+    publish.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                         help="print the snapshot name, path and byte count as JSON")
 
     snapshot = command("snapshot", "export a group handoff snapshot")
     snapshot.add_argument("--max-events", type=_id, metavar="N", default=50)
@@ -517,6 +544,67 @@ def _files(client: Client, args: argparse.Namespace) -> dict:
                         include_hidden=1 if args.hidden else None, limit=args.limit)
 
 
+def _read_json_input(path: Path | None):
+    if path is None:
+        raw = getattr(sys.stdin, "buffer", sys.stdin).read(_MAX_JSON_INPUT + 1)
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+    else:
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_JSON_INPUT + 1)
+    if len(raw) > _MAX_JSON_INPUT:
+        raise ValueError("JSON input exceeds 256 KiB.")
+
+    def finite_number(text):
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError
+        return value
+
+    try:
+        return json.loads(raw.decode("utf-8"), parse_float=finite_number, parse_constant=finite_number)
+    except (ValueError, RecursionError):
+        raise ValueError("Expected valid UTF-8 JSON input.") from None
+
+
+def _cloud_batch(client: Client, args: argparse.Namespace) -> dict:
+    if args.action == "status":
+        return client.request("cloud-batch/status")
+    if not getattr(args, "group", None):
+        raise ValueError("Specify --group for cloud-batch run.")
+    if not 0 < args.budget_usd <= 1:
+        raise ValueError("--budget-usd must be positive and at most 1.")
+    if not 0 < args.max_gb <= 100:
+        raise ValueError("--max-gb must be positive and at most 100.")
+    if not 1 <= args.workers <= 8:
+        raise ValueError("--workers must be between 1 and 8.")
+
+    # A manifest supplies tasks only. It cannot opt into spending or raise caps.
+    manifest = _read_json_input(args.manifest)
+    tasks = manifest.get("tasks") if isinstance(manifest, dict) else manifest
+    if not isinstance(tasks, list) or not 1 <= len(tasks) <= 32:
+        raise ValueError("Expected a manifest with 1 to 32 tasks.")
+    for task in tasks:
+        if not isinstance(task, dict) or not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
+            raise ValueError("Each task must be an object with a non-empty prompt.")
+    return client.request(f"groups/{args.group}/cloud-batch", {
+        "schema": 1, "provider": "cloud", "tasks": tasks, "bucket": args.bucket,
+        "dry_run": not args.live, "total_budget_usd": args.budget_usd,
+        "max_gb": args.max_gb, "workers": args.workers, "post_board": args.post_board,
+        "publish_snapshot": args.publish_snapshot, "snapshot_name": args.snapshot_name,
+    }, timeout=150)
+
+
+def _hub_publish(args: argparse.Namespace, token: str) -> dict:
+    payload = _read_json_input(args.input)
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a snapshot object.")
+    # Free-form summaries may contain assignments even under innocuous keys.
+    clean = _safe_readout(payload, token)
+    path = sibling("orbit_hub").write_snapshot_atomic(args.snapshot_dir, args.name, clean)
+    return {"ok": True, "name": args.name, "path": str(path), "bytes": path.stat().st_size}
+
+
 def run(client: Client, args: argparse.Namespace) -> dict:
     session = getattr(args, "session", None)
     group = getattr(args, "group", None)
@@ -558,6 +646,8 @@ def run(client: Client, args: argparse.Namespace) -> dict:
         return client.request("forgejo/summary?refresh=1" if args.refresh else "forgejo/summary")
     if args.command == "lan":
         return client.request("lan-viewer/summary?refresh=1" if args.refresh else "lan-viewer/summary")
+    if args.command == "cloud-batch":
+        return _cloud_batch(client, args)
     if args.command == "snapshot":
         group = group or _env_id("ORBIT_GROUP_ID")
         if not group and session:
@@ -741,11 +831,12 @@ def run(client: Client, args: argparse.Namespace) -> dict:
 
 
 def _safe_readout(data: dict | str, token: str) -> dict | str:
-    """Protect both output modes from credentials in Git subjects and project text."""
+    """Protect both output modes from credentials in free-form text and nested data."""
     batch = sibling("orbit_batch")
 
     def clean(value, key=""):
-        if key != "forgejo_token_path" and re.search(r"token|password|secret|authorization|api_key", key, re.I):
+        if key != "forgejo_token_path" and re.search(
+                r"token|password|secret|authorization|(?:api|private)[_ -]?key|cookie|mnemonic|seed", key, re.I):
             return "[redacted]"
         if isinstance(value, dict):
             return {k: clean(v, k) for k, v in value.items()}
@@ -763,7 +854,9 @@ def _safe_readout(data: dict | str, token: str) -> dict | str:
         if key in ("sha", "head_sha", "remote_sha"):
             return value
         value = re.sub(r"(://)[^/\s@]+@", r"\1[redacted]@", value)
-        value = re.sub(r"\b(?:Bearer\s+\S+|(?:gh[pousr]_|github_pat_|glpat-|sk-)[\w-]{12,})",
+        if re.search(r"""(?:api|private)[_ -]?key["']?\s*[:=]|-----BEGIN [^-]*PRIVATE KEY""", value, re.I):
+            return "[redacted]"
+        value = re.sub(r"\b(?:Bearer\s+\S+|(?:gh[pousr]_|github_pat_|glpat-|sk-)[\w-]{10,}|AIza[\w-]{20,})",
                        "[redacted]", value, flags=re.IGNORECASE)
         return batch.redact_summary(value)
 
@@ -834,6 +927,30 @@ def _display_files(data: dict) -> str:
 
 
 def _display(data: dict) -> str:
+    if "runner_configured" in data and "enabled" in data:
+        ready = data["enabled"] and data["runner_configured"]
+        limits = data.get("limits", {})
+        return (
+            f"Cloud batch ({'live runner ready' if ready else 'dry-run only'})  "
+            f"runner={data.get('runner_name') or '(unset)'}  "
+            f"snapshot_dir_configured={data.get('snapshot_dir_configured', False)}\n"
+            f"  Limits  USD {limits.get('max_budget_usd', '?')}  {limits.get('max_gb', '?')} GB  "
+            f"{limits.get('max_tasks', '?')} tasks  {limits.get('max_workers', '?')} workers"
+        )
+    if data.get("provider") == "cloud" or "board_summary" in data:
+        usage = data.get("usage", {})
+        lines = [
+            f"Cloud batch ({data.get('state', '?')})  group={data.get('group_id', '?')}  "
+            f"bucket={data.get('bucket', '?')}  tasks={data.get('task_count', '?')}  "
+            f"snapshot_published={data.get('snapshot_published', False)}",
+            f"  Estimated USD {usage.get('estimated_usd', '?')}  spent USD {usage.get('spent_usd', '?')}  "
+            f"scanned {usage.get('scanned_gb', '?')} GB",
+        ]
+        if data.get("board_summary"):
+            lines.append(data["board_summary"])
+        return "\n".join(lines)
+    if data.get("ok") and "path" in data and "bytes" in data and "name" in data:
+        return f"Published {data['path']} ({data['bytes']} bytes)"
     if "effective" in data and "settings" in data:
         return _display_settings(data)
     if "remotes" in data and "unpushed_commits" in data:
@@ -1108,13 +1225,16 @@ def main(argv: list[str] | None = None) -> int:
             print(_display(data))
         return int(not data.get("ok", True))
     token = getattr(args, "token", os.environ.get("ORBIT_TOKEN", ""))
-    url = getattr(args, "url", None)
-    if url is None and getattr(args, "profile", None):
-        url = groups.sibling("orbit_remotes").resolve_profile(args.profile)["url"]
-    url = url or os.environ.get("ORBIT_DAEMON_URL", DEFAULT_URL)
-    protect_output = args.command in ("settings", "git-remotes", "files")
+    protect_output = args.command in ("settings", "git-remotes", "files", "cloud-batch", "hub-publish")
     try:
-        data = run(Client(url, token), args)
+        if args.command == "hub-publish":
+            data = _hub_publish(args, token)
+        else:
+            url = getattr(args, "url", None)
+            if url is None and getattr(args, "profile", None):
+                url = groups.sibling("orbit_remotes").resolve_profile(args.profile)["url"]
+            url = url or os.environ.get("ORBIT_DAEMON_URL", DEFAULT_URL)
+            data = run(Client(url, token), args)
         if protect_output:
             data = _safe_readout(data, token)
         if getattr(args, "json", False):
@@ -1129,6 +1249,10 @@ def main(argv: list[str] | None = None) -> int:
             print(output)
         if "timed_out" in data:
             return int(bool(data["timed_out"]))
+        if args.command == "cloud-batch":
+            return int(data.get("state") == "error" or any(
+                isinstance(r, dict) and r.get("state") == "error" for r in data.get("results", [])
+            ))
         return int(any(r["status"] == "error" for r in data.get("results", [])))
     except (OSError, RuntimeError, ValueError, LookupError, TypeError, http.client.HTTPException) as exc:
         message = str(exc)

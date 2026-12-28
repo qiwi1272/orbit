@@ -110,6 +110,48 @@ directory and send the assignment with exact IDs after it is ready.
 
 Use exactly one destination. Add `--no-submit` to omit the PTY Enter.
 
+## Cloud batches
+
+Check the selected daemon's runner, limits and snapshot configuration first.
+Preview a batch without posting to the group board with these commands.
+
+```sh
+orbit-ctl cloud-batch status --json
+orbit-ctl cloud-batch run --group "$G" --manifest tasks.json --no-board
+```
+
+Pass `--group` explicitly. The CLI reads up to 256 KiB of UTF-8 JSON from
+`--manifest FILE`. Supply an array of 1–32 tasks or an object such as
+`{"tasks":[{"title":"Review","prompt":"Summarize the release notes."}]}`.
+Each task needs a nonempty `prompt`. Optional fields are `id`, `title`, `model`
+and `kind`. Keep credentials out of all inputs. Only tasks come from the file.
+
+| Run option | Behavior |
+| --- | --- |
+| `--bucket NAME` | Choose `free` (default), `enterprise` or `radar`. |
+| `--budget-usd USD`, `--max-gb GB` | Positive caps for the whole batch. Defaults are $0.05 and 25 GB. Maximums are $1.00 and 100 GB. |
+| `--workers N` | Run up to N tasks in parallel. Default 3, range 1–8. |
+| `--live` | Request billable execution on a host with an enabled runner. Omit for a dry run. |
+| `--no-board` | Skip the redacted group summary. The daemon posts it by default even for dry runs. |
+| `--publish-snapshot` | Publish telemetry in the daemon's configured snapshot directory. |
+| `--snapshot-name NAME` | Set the telemetry stem (default `cloud_batch_telemetry`). This alone does not publish. |
+| `--json` | Print the redacted response including per-task results, usage and publication status. |
+
+## Local hub snapshots
+
+`hub-publish --snapshot-dir DIR --name NAME [--input FILE] [--json]` runs on
+the CLI machine without contacting a daemon. Supply one UTF-8 JSON object
+(up to 256 KiB) from a file or standard input. Omit `schema` or set it to 1.
+
+```sh
+orbit-ctl hub-publish --snapshot-dir snapshots --name capacity --input capacity.json --json
+```
+
+Use an owner-only directory without symlinks. A name starts with an ASCII
+letter or digit and may contain letters, digits, dots, underscores and hyphens
+up to 64 characters. Publishing redacts the object and atomically replaces
+`DIR/NAME.json` with a 0600 file. The command reports the path and byte count.
+
 ## Board and progress
 
 | Command | Behavior |

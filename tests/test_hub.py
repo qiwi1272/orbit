@@ -113,7 +113,7 @@ class IdentityTests(TempCase):
             "shared_servers": None,
             "features": ["capabilities", "shared_servers", "fleet", "portable", "remotes",
                          "search", "log", "timeline", "doctor", "batch", "worktrees", "forgejo",
-                         "lan_viewer", "settings", "git_remotes", "files"],
+                         "lan_viewer", "settings", "git_remotes", "files", "cloud_batch"],
         })
         caps["features"].clear()
         self.assertTrue(hub.build_capabilities(**args)["features"])
@@ -126,6 +126,52 @@ class IdentityTests(TempCase):
 
 
 class SnapshotPublisherTests(TempCase):
+    def publish(self, name, data=b"", *options):
+        return subprocess.run(
+            [sys.executable, "-I", "-B", hub.__file__, "--publish-snapshot",
+             self.root / "sources", name, *options],
+            cwd=self.root, input=data, capture_output=True, timeout=5,
+        )
+
+    def test_cli_publishes_from_stdin_and_file_without_serving(self):
+        target = self.root / "sources" / "budget.json"
+        payload = {"title": "Crédits", "api_key": PRIVATE, "summary": "id " + "ghp_" + "x" * 12}
+        source = self.root / "input.json"
+        source.write_text(json.dumps(TELEMETRY), encoding="utf-8")
+        for data, options, expected in (
+            (json.dumps(payload).encode(), (), {"schema": 1, "title": "Crédits",
+                                               "api_key": "[redacted]", "summary": "id [redacted]"}),
+            (b"invalid", ("--input", source), TELEMETRY),
+        ):
+            with self.subTest(options=options):
+                result = self.publish("budget", data, *options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+                self.assertEqual(json.loads(target.read_bytes()), expected)
+                receipt = {"ok": True, "name": "budget", "path": str(target), "bytes": target.stat().st_size}
+                self.assertEqual(result.stdout, (json.dumps(receipt, separators=(",", ":")) + "\n").encode())
+                self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_cli_rejects_invalid_inputs_without_echoing_data_or_replacing_file(self):
+        target = hub.write_snapshot_atomic(self.root / "sources", "budget", TELEMETRY)
+        oversized = b"{}" + b" " * hub.MAX_RESPONSE_BYTES
+        source = self.root / "oversized.json"
+        source.write_bytes(oversized)
+        for name, data, options in (
+            ("budget", b"[]", ()), ("budget", b'{"schema":2}', ()),
+            ("budget", PRIVATE.encode(), ()), ("budget", b"\xff", ()),
+            ("../invalid", b"{}", ()), ("budget", oversized, ()),
+            ("budget", b"", ("--input", source)),
+        ):
+            with self.subTest(name=name, size=len(data), options=options):
+                result = self.publish(name, data, *options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertNotIn(PRIVATE.encode(), result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+                self.assertEqual(json.loads(target.read_bytes()), TELEMETRY)
+
     def test_private_redacted_snapshot_round_trip(self):
         directory = self.root / "new" / "sources"
         data = {"state": "up", "rows": ({"token": PRIVATE, "detail": "hash " + HEX},)}
@@ -333,25 +379,48 @@ class FleetTests(TempCase):
         self.assertIsNone(result["lan_status"])
         self.assert_redacted(result)
 
-    def test_lan_viewer_and_snapshot_precedence(self):
+    def test_lan_viewer_and_snapshot_merge(self):
         base = "http://localhost:8080"
-        body = {"sources": {"host": {"state": "ready", "cookie": PRIVATE, "details": HEX}}}
+        body = {"schema": 2, "execution_enabled": True, "hosts": [{"name": "host"}],
+                "venues": [{"name": "venue"}], "sources": {
+                    "remote": {"state": "ready", "cookie": PRIVATE, "details": HEX},
+                    "local": {"status": "old"},
+                }}
         fetch = Mock(return_value=body)
         opts = {"lan_viewer_url": base, "lan_fetcher": fetch, "timeout": 2.5}
         (self.root / "local.json").write_text('{"status":"ok"}')
-        local = hub.aggregate_fleet([], snapshot_dir=self.root, **opts)
-        self.assertEqual(local["lan_status"]["sources"], {"local": {"status": "ok"}})
-        fetch.assert_not_called()
-        viewer = hub.aggregate_fleet([], **opts)
+        local = {"local": {"status": "ok"}}
+        expected = {**EMPTY, "hosts": body["hosts"], "venues": body["venues"],
+                    "reachable": True, "error": None, "sources": {
+                        **local, "remote": {"state": "ready", "cookie": "[redacted]", "details": "[redacted]"},
+                    }}
+        merged = hub.aggregate_fleet([], snapshot_dir=self.root, **opts)
+        self.assertEqual(merged["lan_status"], expected)
         fetch.assert_called_once_with(base + "/status.json", 2.5)
-        self.assertEqual(viewer["lan_status"]["sources"]["host"]["state"], "ready")
-        self.assert_redacted(viewer)
+        self.assertEqual(body["sources"]["local"]["status"], "old")
+        viewer = hub.aggregate_fleet([], **opts)
+        self.assertEqual(viewer["lan_status"], hub.orbit_lan_viewer.redact_value(body))
         fetch.return_value = 200, json.dumps(body)
         self.assertEqual(hub.aggregate_fleet([], **opts)["lan_status"], viewer["lan_status"])
+        self.assertEqual(hub.aggregate_fleet([], snapshot_dir=self.root, **opts)["lan_status"], expected)
+        fetch.return_value = {"sources": [{"name": "remote", **QUEUE}, {"name": "local"}, None]}
+        merged = hub.aggregate_fleet([], snapshot_dir=self.root, **opts)
+        self.assertEqual(merged["lan_status"]["sources"], {**local, "remote": {"name": "remote", **QUEUE}})
         fetch.side_effect = OSError(PRIVATE)
         failed = hub.aggregate_fleet([], **opts)
         self.assertFalse(failed["lan_status"]["reachable"])
         self.assert_redacted(failed)
+        offline = hub.aggregate_fleet([], snapshot_dir=self.root, **opts)
+        self.assertEqual(offline["lan_status"], {**failed["lan_status"], **EMPTY, "sources": local})
+
+    def test_empty_snapshot_directory_keeps_viewer_sources_in_direct_fleet_poll(self):
+        body = {"sources": {"remote": TELEMETRY}, "venues": {"desk": "ok"}}
+        with patch.object(hub.orbit_lan_viewer, "_http_get", return_value=(200, json.dumps(body))):
+            fleet = hub.aggregate_fleet([], lan_viewer_url="http://localhost:8080", snapshot_dir=self.root)
+        status = fleet["lan_status"]
+        self.assertTrue(status["reachable"])
+        self.assertEqual(status["sources"], body["sources"])
+        self.assertEqual(status["venues"], [{"name": "desk", "state": "ok", "details": {}}])
 
 
 class DashboardTests(unittest.TestCase):
@@ -423,6 +492,32 @@ class DashboardTests(unittest.TestCase):
             assert.ok(text("metrics").includes("Quota<img>2"));
             assert.ok(!all(byId("metrics")).some(el => el.tag === "img" || el.className?.includes("arbitrary")));
             assert.ok(text("sources").includes("devokjobsAction queueusageok"));
+
+            // Local snapshots still drive the dashboard during a viewer outage.
+            const usage = {...budget, summary: "Safe <b>summary</b>", updated_utc: "2026-01-01T00:00Z",
+              metrics: [{...budget.metrics[0], note: "Spend <img>"},
+                        {...budget.metrics[1], detail: "Retry <script>"}]};
+            showStatus({schema: 1, reachable: false, hosts: [], venues: [], sources: {actions: queue, usage}});
+            assert.equal(byId("count").textContent, 2);
+            assert.ok(text("sources").includes("actionsAction queueusageTelemetry"));
+            assert.ok(text("sources").includes("LAN viewer offline"));
+            assert.equal(byId("queue").hidden, false);
+            assert.deepEqual(visible(), queue.items.map(item => item.title));
+            assert.equal(byId("telemetry").hidden, false);
+            for (const value of [usage.summary, "Updated " + usage.updated_utc, "Spend <img>", "Retry <script>"])
+              assert.ok(text("metrics").includes(value), value);
+            assert.ok(!all(byId("metrics")).some(el => ["img", "script", "b"].includes(el.tag)));
+            showStatus({reachable: true, sources: {usage: {...usage, updated_at: 0}},
+                        hosts: [{name: "dev", state: "up"}], venues: [{name: "desk", state: "ok"}]});
+            assert.equal(byId("count").textContent, 3);
+            assert.ok(!text("sources").includes("offline"));
+            assert.ok(text("metrics").includes("Updated 0"));
+            assert.ok(!text("metrics").includes(usage.updated_utc));
+            assert.equal(byId("queue").hidden, true);
+            showStatus({reachable: false, sources: {}});
+            assert.equal(byId("count").textContent, "—");
+            assert.equal(byId("telemetry").hidden, true);
+
             for (const status of [null, {sources: {legacy: {state: "up"}}},
                                   {schema: 2, sources: {jobs: queue, usage: budget}},
                                   {sources: {jobs: {...queue, schema: 2}, usage: {...budget, metrics: {}}}}]) {
@@ -572,11 +667,52 @@ class ServerTests(TempCase):
         }).encode())
         self.start(lan_viewer_url=url)
         status = self.request("/status.json")
+        self.assertNotIn("sources", status)
         self.assertEqual({v["name"]: v["details"] for v in status["venues"]}, {
             "actions": QUEUE, "budget": dict(TELEMETRY, cookie="[redacted]"),
         })
         self.assertEqual(self.request("/fleet.json")["lan_status"], status)
         self.assert_redacted(status)
+
+    def test_merged_status_and_fleet_keep_local_sources_when_viewer_fails(self):
+        upstream, url = self.upstream()
+        snapshots = self.root / "snapshots"
+        hub.write_snapshot_atomic(snapshots, "budget", TELEMETRY)
+        body = {"schema": 1, "execution_enabled": True,
+                "hosts": {"dev": "up"}, "venues": {"desk": "ready"},
+                "sources": {"actions": dict(QUEUE, api_key=PRIVATE),
+                            "budget": {"name": "stale", "state": "old"}}}
+        upstream.replies["/status.json"] = (200, json.dumps(body).encode())
+        self.start(lan_viewer_url=url, snapshot_dir=snapshots, cache_ttl=60)
+        status = self.request("/status.json")
+        self.assertEqual(status["schema"], 1)
+        self.assertIs(status["execution_enabled"], False)
+        self.assertTrue(status["reachable"])
+        self.assertIsNone(status["error"])
+        self.assertEqual(status["hosts"], [{"name": "dev", "state": "up", "updated_at": None, "details": {}}])
+        self.assertEqual(status["venues"], [{"name": "desk", "state": "ready", "details": {}}])
+        self.assertEqual(status["sources"], {"actions": dict(QUEUE, api_key="[redacted]"), "budget": TELEMETRY})
+        self.assertEqual(self.request("/fleet.json")["lan_status"], status)
+        self.assertEqual(len(upstream.requests), 1)
+
+        upstream.replies["/status.json"] = (503, PRIVATE.encode())
+        offline = self.request("/fleet.json?refresh=1")["lan_status"]
+        self.assertFalse(offline["reachable"])
+        self.assertTrue(offline["error"])
+        self.assertEqual(offline["hosts"], [])
+        self.assertEqual(offline["venues"], [])
+        self.assertEqual(offline["sources"], {"budget": TELEMETRY})
+        self.assert_redacted(offline)
+        hub.write_snapshot_atomic(snapshots, "actions", QUEUE)
+        fresh = self.request("/status.json")
+        self.assertEqual(fresh, {**offline, "sources": {"budget": TELEMETRY, "actions": QUEUE}})
+        self.assertEqual(len(upstream.requests), 2)
+
+        upstream.replies["/status.json"] = (200, json.dumps(body).encode())
+        recovered = self.request("/fleet.json?refresh=1")["lan_status"]
+        self.assertTrue(recovered["reachable"])
+        self.assertEqual(recovered["sources"], fresh["sources"])
+        self.assertEqual(self.request("/status.json"), recovered)
 
     def test_real_probe_no_redirect_no_proxy_and_size_limit(self):
         server, url = self.upstream()
@@ -627,7 +763,8 @@ class ServerTests(TempCase):
             shutil.copy(hub_root / "orbit_lib" / f"{name}.py", lib)
         proc = subprocess.run([sys.executable, "-I", "-B", "orbit_hub.py", "--help"],
                               cwd=self.root, text=True, capture_output=True, timeout=10, check=True)
-        for option in ("--host", "--port", "--remotes", "--lan-viewer-url", "--snapshot-dir", "--cache-ttl"):
+        for option in ("--host", "--port", "--remotes", "--lan-viewer-url", "--snapshot-dir",
+                       "--cache-ttl", "--publish-snapshot DIR NAME", "--input FILE"):
             self.assertIn(option, proc.stdout)
 
 

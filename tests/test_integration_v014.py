@@ -254,6 +254,74 @@ class IntegrationV014Tests(unittest.IsolatedAsyncioTestCase):
         after = set((repo / ".orbit-worktrees").iterdir())
         self.assertEqual(before, after)
 
+    async def test_live_worker_scoped_token_handoff_and_revocation(self):
+        daemon = orbitd.OrbitDaemon(port=0, require_auth=True, db_path=self.db_path, web_root=REPO / "web")
+        await daemon.start()
+        self.addAsyncCleanup(daemon.close)
+        host = f"127.0.0.1:{daemon.port}"
+        ctl = str(REPO / "orbit_ctl.py")
+        base_env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "ORBIT_DAEMON_URL": f"http://{host}",
+            "ORBIT_TOKEN": daemon.auth.local_token,
+        }
+
+        def _req(method, path, data=None, token=None, expected=200):
+            conn = HTTPConnection(host, timeout=5)
+            try:
+                hdrs = {}
+                if token:
+                    hdrs["Authorization"] = "Bearer " + token
+                body = None
+                if data is not None:
+                    hdrs["Content-Type"] = "application/json; charset=utf-8"
+                    body = json.dumps(data).encode("utf-8")
+                conn.request(method, path, body, hdrs)
+                resp = conn.getresponse()
+                raw = resp.read()
+                self.assertEqual(resp.status, expected, (method, path, raw))
+                return json.loads(raw) if raw else None
+            finally:
+                conn.close()
+
+        proj = (await asyncio.to_thread(
+            _req, "POST", "/api/projects",
+            {"name": "SecInt", "root_path": str(self.root), "default_harness": "shell"},
+            daemon.auth.local_token, 201))["project"]
+        grp = (await asyncio.to_thread(
+            _req, "POST", "/api/groups",
+            {"project_id": proj["id"], "name": "SecGrp"},
+            daemon.auth.local_token, 201))["group"]
+        worker = (await asyncio.to_thread(
+            _req, "POST", "/api/sessions",
+            {"project_id": proj["id"], "group_id": grp["id"], "role": "worker", "harness": "shell"},
+            daemon.auth.local_token, 201))["session"]
+        wid = worker["id"]
+        wtok = next(t for t, ident in daemon.auth._worker_tokens.items() if ident.session_id == wid)
+
+        # Worker posts its own handoff via orbit-ctl successfully.
+        ok = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-I", "-B", ctl, "board", "--group", str(grp["id"]),
+             "--session", str(wid), "--kind", "handoff", "--post", "Worker scoped handoff"],
+            env={**base_env, "ORBIT_TOKEN": wtok},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        # Worker cannot spawn peer sessions.
+        denied = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-I", "-B", ctl, "spawn", "--harness", "shell", "--group", str(grp["id"])],
+            env={**base_env, "ORBIT_TOKEN": wtok},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertNotEqual(denied.returncode, 0)
+
+        # Killing worker revokes its token immediately.
+        await asyncio.to_thread(_req, "POST", f"/api/sessions/{wid}/kill", {}, daemon.auth.local_token, 200)
+        await asyncio.to_thread(_req, "GET", "/api/auth/me", None, wtok, 401)
+
     @unittest.skipUnless(os.environ.get("DISPLAY"), "Requires Tk")
     def test_workspace_button_lazy_and_local_only(self):
         import tkinter as tk

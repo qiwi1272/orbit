@@ -100,11 +100,14 @@ ProtectHome=read-only
 WantedBy=multi-user.target
 ```
 
-For local snapshots, replace `--lan-viewer-url http://127.0.0.1:18080` with
-`--snapshot-dir /home/hub/orbit-hub/snapshots`. Publish one JSON object
-per regular `*.json` file (up to 256 KiB each) in this dedicated directory.
-The filename stem identifies the source. Snapshots take precedence over a
-viewer, even when the directory is empty. Omit both options for fleet only.
+For local snapshots, pass `--snapshot-dir /home/hub/orbit-hub/snapshots`
+either on its own or alongside `--lan-viewer-url http://127.0.0.1:18080`.
+Publish one JSON object per regular `*.json` file (up to 256 KiB each) in
+this dedicated directory; the filename stem identifies the source. When both
+flags are set, the Hub merges live viewer hosts and venues with local
+snapshot `sources` (local snapshot stems override matching viewer source
+names and stay visible even if the viewer is temporarily unreachable). Omit
+both options for fleet only.
 
 ```sh
 sudo systemctl daemon-reload
@@ -165,8 +168,17 @@ from `venues[].details` in the LAN viewer summary.
   includes both waiting and held items. Optional `owner` and `note` fields
   explain who should act and why. Filters only change the display.
 - **Telemetry** uses `sources.telemetry.metrics`. Give each metric a `label`
-  and `value`. Optional `limit`, `unit`, `status` and `tone` fields add context
-  to the reading. The source's `title` labels the group.
+  and `value`. Optional `limit`, `unit`, `status`, `tone`, and `note`/`detail`
+  fields add context to the reading. Optional `title`, `summary`, and
+  `updated_at`/`updated_utc` fields label the group.
+
+To publish a single `schema: 1` source atomically (`0600` + `os.replace`)
+without writing a helper script, use either the Hub CLI or `orbit-ctl`:
+
+```sh
+python3 -I -B orbit_hub.py --publish-snapshot snapshots telemetry --input telemetry.json
+orbit-ctl hub-publish --snapshot-dir snapshots --name telemetry --input telemetry.json
+```
 
 To try the example, save the response above as `example-status.json` in the
 hub bundle directory, outside `snapshots/`. Run this from that directory

@@ -216,6 +216,15 @@ class DaemonInvariants(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env["ORBIT_CTL"], str(ROOT / "orbit_ctl.py"))
         self.assertEqual(env["ORBIT_SESSION_ID"], "7")
         self.assertEqual(env["ORBIT_PROJECT_ID"], str(self.pid))
+        self.assertNotIn("ORBIT_TOKEN", env)
+
+        coord_env = self.daemon._environment({"id": 8, "project_id": self.pid, "group_id": 1, "role": "coordinator"})
+        self.assertEqual(coord_env["ORBIT_TOKEN"], self.auth.local_token)
+
+        worker_env = self.daemon._environment({"id": 9, "project_id": self.pid, "group_id": 1, "role": "worker"})
+        self.assertIn("ORBIT_TOKEN", worker_env)
+        self.assertNotEqual(worker_env["ORBIT_TOKEN"], self.auth.local_token)
+        self.assertTrue(self.auth.revoke_worker_token(9))
 
 
 if __name__ == "__main__":

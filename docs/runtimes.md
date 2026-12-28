@@ -257,8 +257,10 @@ python3 -I orbit_hub.py --host 127.0.0.1 --port 8080 --remotes "$PWD/remotes.jso
   --lan-viewer-url http://127.0.0.1:18080
 ```
 
-Omit `--lan-viewer-url` for fleet only, or use `--snapshot-dir` with a
-dedicated local JSON directory. Snapshots take precedence over the viewer.
+Omit `--lan-viewer-url` for fleet only, or pass `--snapshot-dir` alone or
+alongside `--lan-viewer-url`. Combined mode merges live viewer hosts and venues
+with local snapshot sources, and local filenames override matching viewer
+source names.
 In a separate hub terminal check the hub, fleet and optional status feed.
 
 ```sh

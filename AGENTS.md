@@ -10,11 +10,11 @@ Orbit is a Python 3.9+ Linux panel, local daemon (`orbitd`), coordination CLI (`
 - `orbit_workspace.py` — Standalone loopback-only thin-client Workspace router serving `web/` plus `/d/<host>/api/...` and `/d/<host>/ws/...` with cookie `Path` scoping and `daemon_id` mismatch guards.
 - `orbit_hub.py` — Persistent `daemon_id`, `GET /api/capabilities`, multi-daemon fleet aggregator, and standalone read-only HTTP status hub for a dedicated hub host (`python3 -I orbit_hub.py`).
 - `orbit.py` — Tk desktop panel (`AccountPanel`, `--overlay`, `--status-config`, **Workspace** launcher).
-- `orbit_ctl.py` — Loopback-only coordination CLI (`--profile`, `spawn`, `send`, `status`, `summary`, `board`, `tail`, `wait`, `kill`, `restart`, `snapshot`, `health`, `digest`, `doctor`, `prune`, `search`, `log`, `timeline`, `export`, `import`, `remotes`, `settings`, `shared`, `fleet`, `capabilities`, `worktrees`, `git-remotes`, `files`, `forgejo`, `lan`).
+- `orbit_ctl.py` — Loopback-only coordination CLI (`--profile`, `spawn`, `send`, `status`, `summary`, `board`, `tail`, `wait`, `kill`, `restart`, `snapshot`, `health`, `digest`, `doctor`, `prune`, `search`, `log`, `timeline`, `export`, `import`, `remotes`, `settings`, `shared`, `fleet`, `capabilities`, `worktrees`, `git-remotes`, `files`, `cloud-batch`, `hub-publish`, `forgejo`, `lan`).
 - `orbit_runtimes.py` — Formal 4-runtime manifests (`daemon`, `workspace`, `hub`, `accounts`), AST import/`sibling()` boundary verifier, SHA-256 bundle exporter, and hardened `systemd` unit generator.
 - `orbit_status.py`, `orbit_title.py`, `orbit_notify.py`, `orbit_gate.sh` — External status-line, title, notification, and gate hook scripts.
 
-### Internal modules (`orbit_lib/`, 25 files + `__init__.py`)
+### Internal modules (`orbit_lib/`, 26 files + `__init__.py`)
 
 - `orbit_lib/orbit_db.py` — SQLite schema & CRUD (`~/.orbit-agy/accounts.sqlite3`, `0700`/`0600`, `secure_delete`, `foreign_keys`).
 - `orbit_lib/orbit_harnesses.py` — Validated `list[str]` argv builders for `agy`, `codex`, and `shell`.
@@ -26,6 +26,7 @@ Orbit is a Python 3.9+ Linux panel, local daemon (`orbitd`), coordination CLI (`
 - `orbit_lib/orbit_lan_viewer.py` — Read-only host and venue status from `/status.json`, redacted before caching.
 - `orbit_lib/orbit_recovery.py` — Stale-session reconciliation, restart directory selection, and Markdown group snapshots.
 - `orbit_lib/orbit_batch.py` — Bounded parallel structured worker batches, group health summaries, activity text extraction, and redacted handoff digests.
+- `orbit_lib/orbit_cloud_batch.py` — Opt-in Coordinator-host-only cloud-batch runner (OFF by default, dry-run default, hard `$1.00` USD / `100 GB` caps, forbidden-secret rejection, redacted board rollups, and `schema: 1` hub telemetry snapshot builder).
 - `orbit_lib/orbit_doctor.py` — Read-only host diagnostics (DB integrity/perms, stale sessions, orphaned worktrees, harnesses, token safety, web asset audit).
 - `orbit_lib/orbit_waves.py` — Contract ownership parser, overlap/path validation, clean worktree branch preparation, commit audit, and atomic cherry-pick with rollback.
 - `orbit_lib/orbit_dispatch.py` — Harness-aware PTY input planning (split body + delayed Enter for `codex`/`agy`, bracketed paste, UTF-8-safe chunking) and Codex effort argv helper.

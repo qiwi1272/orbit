@@ -1,5 +1,7 @@
 const MAX_CONCURRENCY = 32;
 const MAX_BATCH_TASKS = 64;
+const MAX_CLOUD_TASKS = 32;
+const CLOUD_BUCKETS = ["free", "enterprise", "radar"];
 
 function badge(node, text, tone = "muted") {
   return node("span", "ops-badge ops-" + tone, text);
@@ -66,11 +68,11 @@ function field(node, label, control, cls = "") {
   return wrapper;
 }
 
-function select(node, name, choices) {
+function select(node, name, choices, labels = {}) {
   const control = node("select");
   control.name = name;
   for (const value of choices) {
-    const option = node("option", "", value || "Default");
+    const option = node("option", "", labels[value] || value || "Default");
     option.value = value;
     control.append(option);
   }
@@ -83,6 +85,8 @@ function taskRow(node, button, onRemove) {
   const legend = node("legend");
   const harness = select(node, "harness", ["codex", "agy"]);
   const effort = select(node, "effort", ["", "medium", "high", "xhigh", "max", "ultra"]);
+  const harnessField = field(node, "Harness", harness);
+  const effortField = field(node, "Effort", effort);
   const title = node("input");
   Object.assign(title, {name: "title", maxLength: 160, placeholder: "Optional", autocomplete: "off"});
   const prompt = node("textarea");
@@ -94,18 +98,24 @@ function taskRow(node, button, onRemove) {
     ultra.disabled = harness.value === "agy";
     if (ultra.disabled && effort.value === "ultra") effort.value = "";
   };
-  element.append(legend, field(node, "Harness", harness), field(node, "Title", title, "batch-title"),
-    field(node, "Effort", effort), remove, field(node, "Prompt", prompt, "batch-prompt"));
+  element.append(legend, harnessField, field(node, "Title", title, "batch-title"),
+    effortField, remove, field(node, "Prompt", prompt, "batch-prompt"));
 
-  function read() {
-    const task = {harness: harness.value, title: title.value.trim(), prompt: prompt.value};
+  function setCloud(cloud) {
+    harnessField.hidden = effortField.hidden = cloud;
+    harness.disabled = effort.disabled = cloud;
+  }
+  function read(cloud) {
+    const task = {title: title.value.trim(), prompt: prompt.value};
+    if (cloud) return task;
+    task.harness = harness.value;
     if (effort.value) task.effort = effort.value;
     return task;
   }
-  return {element, legend, remove, read};
+  return {element, legend, remove, setCloud, read};
 }
 
-function resultCard(node, index, result) {
+function resultCard(node, index, result, cloud = false) {
   const card = node("article", "batch-result");
   const line = node("div", "ops-row");
   line.append(node("strong", "", "Task " + (index + 1)));
@@ -115,12 +125,34 @@ function resultCard(node, index, result) {
     return card;
   }
   const {session_id: id, state, exit_code: code, summary} = result;
-  line.append(badge(node, state, state === "done" ? "ok" : "fail"),
-    node("code", "", id == null ? "No session" : "Session #" + id),
-    node("code", "", "Exit code " + (code ?? "—")));
+  if (cloud) {
+    const tone = state === "done" ? "ok" : state === "error" ? "fail" : "muted";
+    line.append(badge(node, state === "dry_run" ? "Dry run" : state, tone));
+    if (result.id != null) line.append(node("code", "", result.id));
+  } else {
+    line.append(badge(node, state, state === "done" ? "ok" : "fail"),
+      node("code", "", id == null ? "No session" : "Session #" + id),
+      node("code", "", "Exit code " + (code ?? "—")));
+  }
   // The daemon strips terminal escapes and redacts summaries before returning them.
   if (summary) card.append(node("pre", "", summary));
   return card;
+}
+
+function cloudSummary(node, {dry_run, bucket, usage, caps, board_summary, snapshot_published}) {
+  const summary = node("div", "batch-result batch-cloud-summary");
+  const line = node("div", "ops-row");
+  const usd = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 6});
+  const money = value => Number.isFinite(value) ? usd.format(value) : "—";
+  line.append(badge(node, dry_run ? "Dry run" : "Live", dry_run ? "muted" : "warn"),
+    badge(node, "Bucket " + bucket),
+    badge(node, `Spend ${money(usage?.spent_usd)} / ${money(caps?.total_budget_usd)}`),
+    badge(node, `Scan ${usage?.scanned_gb ?? "—"} / ${caps?.max_gb ?? "—"} GB`));
+  if (dry_run && usage?.estimated_usd != null) line.append(badge(node, "Estimate " + money(usage.estimated_usd)));
+  if (snapshot_published) line.append(badge(node, "Telemetry published", "ok"));
+  summary.append(line);
+  if (board_summary) summary.append(node("pre", "", board_summary));
+  return summary;
 }
 
 async function loadBatchCapacity(request, concurrency, hint, {isBusy} = {}) {
@@ -158,18 +190,97 @@ async function loadBatchCapacity(request, concurrency, hint, {isBusy} = {}) {
   updateHint();
 }
 
+function cloudBatchControls(node, request, update) {
+  const element = node("div", "batch-cloud");
+  const hint = node("span", "batch-cloud-status");
+  hint.setAttribute("role", "status");
+  const bucket = select(node, "bucket", CLOUD_BUCKETS);
+  function number(name, value, min, max, step) {
+    return Object.assign(node("input"), {type: "number", name, value, min, max, step, required: true});
+  }
+  const budget = number("total_budget_usd", "0.05", 0.001, 1, 0.01);
+  const scan = number("max_gb", "25", 0.1, 100, 0.5);
+  const workers = number("workers", "3", 1, 8, 1);
+  const dry = Object.assign(node("input"), {type: "checkbox", name: "dry_run", checked: true});
+  dry.onchange = update;
+  const publish = Object.assign(node("input"), {type: "checkbox", name: "publish_snapshot", checked: false});
+  const checks = node("div", "ops-row");
+  checks.append(field(node, "Dry run", dry, "batch-post"), field(node, "Publish hub telemetry", publish, "batch-post"));
+  element.append(field(node, "Bucket", bucket), field(node, "Budget (USD)", budget),
+    field(node, "Max scan (GB)", scan), field(node, "Workers", workers), checks);
+
+  let liveReady = false, canPublish = false, generation = 0;
+  const isLive = () => liveReady && !dry.checked;
+  const caps = " · Caps $1.00 USD / 100 GB";
+  async function refresh() {
+    const version = ++generation;
+    liveReady = canPublish = false;
+    dry.checked = true;
+    publish.checked = false;
+    hint.textContent = "Checking host…" + caps;
+    update();
+    let data;
+    try {
+      data = await request("/api/cloud-batch/status");
+    } catch {
+      // Older daemons may not expose cloud status. Keep dry runs available.
+    }
+    if (version !== generation) return;
+    liveReady = data?.enabled === true && data.runner_configured === true;
+    canPublish = data?.snapshot_dir_configured === true;
+    const mode = liveReady ? "Live runner ready" : "Dry-run only";
+    hint.textContent = mode + (data ? "" : " · Host status unavailable") + caps;
+    update();
+  }
+
+  function show(active, locked) {
+    element.hidden = hint.hidden = !active;
+    for (const input of [bucket, budget, scan, workers]) input.disabled = !active || locked;
+    dry.disabled = !active || locked || !liveReady;
+    publish.disabled = !active || locked || !canPublish;
+  }
+
+  function read(info) {
+    if (!CLOUD_BUCKETS.includes(bucket.value)) {
+      info.textContent = "Choose a cloud bucket.";
+      return;
+    }
+    for (const [input, label] of [[budget, "budget (USD)"], [scan, "max scan (GB)"], [workers, "worker count"]]) {
+      const value = Number(input.value);
+      if (!Number.isFinite(value) || value < input.min || value > input.max ||
+          (input === workers && !Number.isInteger(value))) {
+        info.textContent = `Choose a ${label} from ${input.min} to ${input.max}.`;
+        return;
+      }
+    }
+    return {
+      provider: "cloud", schema: 1, bucket: bucket.value, dry_run: !isLive(),
+      total_budget_usd: Number(budget.value), max_gb: Number(scan.value), workers: Number(workers.value),
+      publish_snapshot: canPublish && publish.checked
+    };
+  }
+  return {element, hint, refresh, show, read, isLive};
+}
+
 export function createBatchModal({request, node, icon, button, group, writable, onComplete}) {
   const element = node("form", "batch-modal");
+  const provider = select(node, "provider", ["local", "cloud"], {local: "Local CLI", cloud: "Cloud batch"});
+  const isCloud = () => provider.value === "cloud";
+  const maxTasks = () => isCloud() ? MAX_CLOUD_TASKS : MAX_BATCH_TASKS;
+  const cloud = cloudBatchControls(node, request, update);
+  const header = node("div", "ops-row");
+  header.append(field(node, "Provider", provider, "batch-provider"), cloud.hint);
   const list = node("div", "batch-tasks");
   const actions = node("div", "ops-row");
   const add = button("Add task", () => {
-    if (writable() && !busy && rows.length < MAX_BATCH_TASKS) addRow();
+    if (writable() && !busy && rows.length < maxTasks()) addRow();
   }, "", "plus");
   const taskCount = node("small");
   const concurrency = node("input");
   Object.assign(concurrency, {type: "number", name: "max_concurrency", min: 1, max: MAX_CONCURRENCY,
     value: "", placeholder: "Auto", required: false});
   concurrency.style.minWidth = "8rem"; // Fit "Auto (16)" alongside the number controls.
+  const limitField = field(node, "Max concurrency", concurrency, "batch-limit");
   const capacity = node("small", "batch-capacity");
   capacity.setAttribute("role", "status");
   const post = node("input");
@@ -180,16 +291,34 @@ export function createBatchModal({request, node, icon, button, group, writable, 
   const results = node("div", "batch-results");
   const rows = [];
   let busy = false;
-  actions.append(add, taskCount, field(node, "Max concurrency", concurrency, "batch-limit"),
-    field(node, "Post to board", post, "batch-post"), submit);
-  element.append(list, actions, capacity, info, results);
+  actions.append(add, taskCount, limitField, field(node, "Post to board", post, "batch-post"), submit);
+  element.append(header, cloud.element, list, actions, capacity, info, results);
+
+  provider.onchange = () => {
+    info.textContent = "";
+    results.replaceChildren();
+    if (isCloud()) return cloud.refresh();
+    update();
+  };
 
   function update() {
     const locked = busy || !writable();
-    add.disabled = locked || rows.length >= MAX_BATCH_TASKS;
-    concurrency.disabled = post.disabled = submit.disabled = locked;
-    taskCount.textContent = `${rows.length} / ${MAX_BATCH_TASKS}`;
-    rows.forEach(({element, legend, remove}, index) => {
+    const active = isCloud(), max = maxTasks();
+    element.dataset.provider = provider.value;
+    // Browsers anchor steps at min, so both cloud defaults need explicit range validation.
+    element.noValidate = active;
+    cloud.show(active, locked);
+    limitField.hidden = capacity.hidden = active;
+    concurrency.disabled = active || locked;
+    provider.disabled = post.disabled = locked;
+    add.disabled = locked || rows.length >= max;
+    // Keep all local drafts when switching a large batch to cloud.
+    submit.disabled = locked || rows.length > max;
+    submit.textContent = active && cloud.isLive() ? "Run live batch" : "Run batch";
+    taskCount.className = rows.length > max ? "ops-warn" : "";
+    taskCount.textContent = `${rows.length} / ${max}` + (rows.length > max ? " · Remove excess tasks" : "");
+    rows.forEach(({element, legend, remove, setCloud}, index) => {
+      setCloud(active);
       element.disabled = locked;
       legend.textContent = "Task " + (index + 1);
       remove.setAttribute("aria-label", "Remove task " + (index + 1));
@@ -212,10 +341,19 @@ export function createBatchModal({request, node, icon, button, group, writable, 
   element.onsubmit = async event => {
     event.preventDefault();
     if (busy || !writable()) return;
+    if (rows.length > maxTasks()) {
+      info.textContent = `Limit this batch to ${maxTasks()} tasks.`;
+      return;
+    }
+    const useCloud = isCloud();
     const raw = concurrency.value.trim();
-    const tasks = rows.map(row => row.read());
+    const tasks = rows.map(row => row.read(useCloud));
     const payload = {tasks, post_board: post.checked};
-    if (raw !== "") {
+    if (useCloud) {
+      const options = cloud.read(info);
+      if (!options) return;
+      Object.assign(payload, options);
+    } else if (raw !== "") {
       const limit = Number(raw);
       if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CONCURRENCY) {
         info.textContent = `Choose a concurrency limit from 1 to ${MAX_CONCURRENCY}.`;
@@ -235,9 +373,17 @@ export function createBatchModal({request, node, icon, button, group, writable, 
     let data;
     try {
       data = await request(`/api/groups/${group.id}/batch`, payload);
-      results.replaceChildren(...data.results.map((result, index) => resultCard(node, index, result)));
-      const done = data.results.filter(result => result.state === "done").length;
-      info.textContent = `Batch complete · ${done} of ${tasks.length} succeeded`;
+      const cards = data.results.map((result, index) => resultCard(node, index, result, useCloud));
+      if (useCloud) {
+        results.replaceChildren(cloudSummary(node, data), ...cards);
+        const label = data.state === "error" ? "Cloud batch failed" :
+          data.dry_run ? "Dry run complete" : "Cloud batch complete";
+        info.textContent = label + " · " + count(tasks.length, "task");
+      } else {
+        results.replaceChildren(...cards);
+        const done = data.results.filter(result => result.state === "done").length;
+        info.textContent = `Batch complete · ${done} of ${tasks.length} succeeded`;
+      }
     } catch (err) {
       results.replaceChildren();
       if (err && typeof err.message === "string" && err.message.trim()) {

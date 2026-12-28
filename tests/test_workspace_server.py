@@ -237,7 +237,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         fetch.side_effect = lambda url, timeout: (
             503 if url == urls["offline"] + "/api/health" else 200, '{"daemon_id":"probe-id"}')
         config = await self.request("/workspace/config")
-        self.assertEqual(config["version"], "0.16.0")
+        self.assertEqual(config["version"], "0.16.1")
         fetch.assert_not_called()
         hosts = await self.request("/workspace/hosts")
         self.assertCountEqual([call.args[0] for call in fetch.call_args_list],

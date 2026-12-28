@@ -28,9 +28,13 @@ DEFAULT_CACHE_TTL = 15.0
 
 _STATUS_PATH = "/status.json"
 _SECRET_KEY = re.compile(
-    r"token|secret|password|private[_ -]?key|authorization|cookie|mnemonic|seed", re.IGNORECASE
+    r"token|secret|password|private[_ -]?key|api[_ -]?key|authorization|cookie|mnemonic|seed",
+    re.IGNORECASE,
 )
-_HEX = re.compile(r"(?:0[xX])?[0-9a-fA-F]{64,}")
+_SECRET_TEXT = re.compile(
+    r"AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}"
+    r"|sk-[A-Za-z0-9_-]{20,}|(?:0[xX])?[0-9a-fA-F]{64,}"
+)
 _REDACTED = "[redacted]"
 
 
@@ -72,7 +76,7 @@ def validate_viewer_url(url: str) -> str:
 
 
 def redact_value(value: Any) -> Any:
-    """Scrub JSON without changing the caller's data, including hex embedded in text."""
+    """Scrub JSON without changing the caller's data, including secrets embedded in text."""
     def clean(node, depth):
         # Leave headroom for copying the cache and serializing the HTTP response.
         if depth > 100:
@@ -81,14 +85,14 @@ def redact_value(value: Any) -> Any:
             result = {}
             for key, item in node.items():
                 if isinstance(key, str) and _SECRET_KEY.search(key):
-                    result[_HEX.sub(_REDACTED, key)] = _REDACTED
+                    result[_SECRET_TEXT.sub(_REDACTED, key)] = _REDACTED
                 else:
                     result[clean(key, depth + 1)] = clean(item, depth + 1)
             return result
         if isinstance(node, list):
             return [clean(item, depth + 1) for item in node]
         if isinstance(node, str):
-            return _HEX.sub(_REDACTED, node)
+            return _SECRET_TEXT.sub(_REDACTED, node)
         if isinstance(node, float) and not math.isfinite(node):
             raise ValueError("Invalid JSON number.")
         return node
@@ -219,10 +223,11 @@ def _rows(collection: dict | list, *, host: bool) -> list[dict]:
 
 class LanViewerClient:
     def __init__(self, base_url=DEFAULT_VIEWER_URL, timeout=DEFAULT_TIMEOUT,
-                 cache_ttl=DEFAULT_CACHE_TTL, use_mullvad_exclude=None):
+                 cache_ttl=DEFAULT_CACHE_TTL, use_mullvad_exclude=None, *, separate_sources=False):
         self.base_url = validate_viewer_url(base_url)
         self.timeout = timeout
         self.cache_ttl = cache_ttl
+        self._separate_sources = separate_sources
         self._exclude = _exclude_path(self.base_url) if use_mullvad_exclude is not False else None
         self._lock = threading.Lock()
         self._cache = None
@@ -231,6 +236,7 @@ class LanViewerClient:
         url = self.base_url + _STATUS_PATH
         error = None
         hosts, venues = [], []
+        sources = {}
         try:
             if self._exclude:
                 status, body = _excluded_get(self._exclude, url, self.timeout)
@@ -241,7 +247,11 @@ class LanViewerClient:
                 hosts, venues = (_rows(data.get("hosts", []), host=True),
                                  _rows(data.get("venues", []), host=False))
                 if "sources" in data:
-                    venues.extend(_rows(data["sources"], host=False))
+                    # The merged hub needs the original source keys for local overrides.
+                    if self._separate_sources:
+                        sources = data["sources"]
+                    else:
+                        venues.extend(_rows(data["sources"], host=False))
                     if not hosts and ("schema" in data or "execution_enabled" in data):
                         updated = data.get("updated_at") if type(data.get("updated_at")) in (str, int) else (
                             data.get("generated_at") if type(data.get("generated_at")) in (str, int) else None
@@ -263,8 +273,11 @@ class LanViewerClient:
             error = "LAN viewer is unreachable."
         except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
             error = "Invalid LAN viewer response."
-        return {"configured": True, "reachable": error is None, "base_url": redact_value(self.base_url),
-                "fetched_at": int(time.time()), "hosts": hosts, "venues": venues, "error": error}
+        summary = {"configured": True, "reachable": error is None, "base_url": redact_value(self.base_url),
+                   "fetched_at": int(time.time()), "hosts": hosts, "venues": venues, "error": error}
+        if self._separate_sources:
+            summary["sources"] = sources
+        return summary
 
     def summary(self, *, force: bool = False) -> dict[str, Any]:
         # Coalesce simultaneous dashboard polls and cache only sanitized summaries.

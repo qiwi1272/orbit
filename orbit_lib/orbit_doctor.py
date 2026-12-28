@@ -46,7 +46,8 @@ forgejo = sibling("orbit_forgejo")
 lan_viewer = sibling("orbit_lan_viewer")
 shared = sibling("orbit_shared")
 
-WEB_ROOT = Path(__file__).resolve().parent.parent / "web"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WEB_ROOT = REPO_ROOT / "web"
 _ASSETS = ("index.html", "app.js", "app.css", "vendor/xterm.js",
            "vendor/xterm.css", "vendor/addon-fit.js")
 _HTML_SINK = re.compile(
@@ -222,6 +223,19 @@ def _web_assets(root, private_files):
     return "ok", "Required web assets present and first-party sources passed inspection.", None
 
 
+def _module_shadowing(repo_root):
+    root = REPO_ROOT if repo_root is None else Path(repo_root)
+    library = root / "orbit_lib"
+    shadowed = sorted(
+        path.name for path in root.glob("orbit_*.py")
+        if path.is_file() and (library / path.name).is_file()
+    )
+    if shadowed:
+        return ("fail", ", ".join(shadowed),
+                "Remove stale copies from the installation root or re-extract Orbit into a clean directory.")
+    return "ok", "No root modules shadow orbit_lib modules.", None
+
+
 def _reachability(service):
     # Authentication belongs exclusively to the opt-in client. Never report
     # response fields or exception text, which could contain private values.
@@ -238,7 +252,7 @@ def _reachability(service):
 
 
 def run_doctor(db, *, db_path=None, web_root=None, active_session_ids=None,
-               check_network: bool = False) -> dict[str, Any]:
+               check_network: bool = False, repo_root=None) -> dict[str, Any]:
     """Inspect an existing connection and workspace without applying repairs."""
     checked_at = int(time.time())
     checks = []
@@ -263,6 +277,7 @@ def run_doctor(db, *, db_path=None, web_root=None, active_session_ids=None,
     check("lan_viewer_config", "integrations", _lan_viewer_config)
     root = WEB_ROOT if web_root is None else Path(web_root)
     check("web_assets", "web", _web_assets, root, private_files)
+    check("module_shadowing", "installation", _module_shadowing, repo_root)
     if check_network:
         check("forgejo_reachability", "integrations", _reachability, "Forgejo")
         check("lan_viewer_reachability", "integrations", _reachability, "LAN viewer")

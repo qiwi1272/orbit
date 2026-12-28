@@ -63,7 +63,7 @@ MAX_RESPONSE_BYTES = 256 * 1024
 _FEATURES = (
     "capabilities", "shared_servers", "fleet", "portable", "remotes", "search",
     "log", "timeline", "doctor", "batch", "worktrees", "forgejo", "lan_viewer",
-    "settings", "git_remotes", "files",
+    "settings", "git_remotes", "files", "cloud_batch",
 )
 _ID_PERMISSIONS = "Use a private 0700 directory and a regular 0600 daemon ID file."
 
@@ -328,15 +328,12 @@ def _viewer_base(url):
     return orbit_remotes.validate_profile({"name": "viewer", "url": url})["url"]
 
 
-def _lan_status(snapshot_dir, lan_viewer_url, timeout, lan_fetcher):
-    if snapshot_dir is not None:
-        return load_snapshot_dir(snapshot_dir)
-    if lan_viewer_url is None:
-        return None
+def _viewer_status(lan_viewer_url, timeout, lan_fetcher, *, separate_sources):
     try:
         base = _viewer_base(lan_viewer_url)
         if lan_fetcher is None:
-            client = orbit_lan_viewer.LanViewerClient(base, timeout=timeout)
+            client = orbit_lan_viewer.LanViewerClient(
+                base, timeout=timeout, separate_sources=separate_sources)
             return client.summary()
         result = lan_fetcher(base + "/status.json", timeout)
         if isinstance(result, dict):
@@ -347,6 +344,38 @@ def _lan_status(snapshot_dir, lan_viewer_url, timeout, lan_fetcher):
     except (OSError, http.client.HTTPException, TypeError, ValueError, OverflowError, RecursionError):
         pass
     return {"reachable": False, "error": "LAN viewer unavailable.", "hosts": [], "venues": []}
+
+
+def _source_map(sources):
+    """Keep map keys intact and index the viewer's list form by source name."""
+    if isinstance(sources, dict):
+        return sources
+    result = {}
+    if isinstance(sources, list):
+        for item in sources:
+            if isinstance(item, str):
+                item = {"name": item}
+            if isinstance(item, dict):
+                name = item.get("name") or item.get("venue")
+                if isinstance(name, str) and name:
+                    result[name] = item
+    return result
+
+
+def _lan_status(snapshot_dir, lan_viewer_url, timeout, lan_fetcher):
+    if lan_viewer_url is None:
+        return load_snapshot_dir(snapshot_dir) if snapshot_dir is not None else None
+    viewer = _viewer_status(lan_viewer_url, timeout, lan_fetcher,
+                            separate_sources=snapshot_dir is not None)
+    if snapshot_dir is None:
+        return viewer
+
+    # Reachability describes the viewer only. Always read current local files.
+    local = load_snapshot_dir(snapshot_dir)
+    return {
+        "reachable": True, "error": None, "hosts": [], "venues": [], **viewer,
+        **local, "sources": {**_source_map(viewer.get("sources")), **local["sources"]},
+    }
 
 
 def aggregate_fleet(
@@ -454,6 +483,7 @@ article p { margin-top: .45rem; }
 #queue-items .badge { flex: none; }
 #queue-items .meta { font-size: .8rem; font-variant-numeric: tabular-nums; }
 #metrics h3 { margin: 1rem 0 .5rem; overflow-wrap: anywhere; }
+#metrics > p { margin-bottom: .5rem; overflow-wrap: anywhere; }
 .metrics { grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr)); }
 .metrics article { padding: .9rem 1rem; }
 .metrics h4 { font-size: .9rem; font-weight: 500; }
@@ -514,6 +544,11 @@ function showFleet(fleet) {
 
 function scalar(value) {
   return typeof value === "string" || typeof value === "number" ? String(value) : "";
+}
+
+function appendUpdated(panel, source) {
+  const updated = scalar(source.updated_at) || scalar(source.updated_utc);
+  if (updated) panel.append(node("p", "Updated " + updated));
 }
 
 const queueStates = new Map([
@@ -587,9 +622,18 @@ function appendTelemetry(name, source) {
     if (limit) reading.append(node("span", " / " + limit));
     if (unit) reading.append(node("span", " " + unit));
     panel.append(reading);
+    for (const note of new Set([scalar(metric.note), scalar(metric.detail)])) {
+      if (note) panel.append(node("p", note));
+    }
     grid.append(panel);
   }
-  if (grid.childElementCount) byId("metrics").append(node("h3", scalar(source.title) || name), grid);
+  if (!grid.childElementCount) return;
+  const metrics = byId("metrics");
+  metrics.append(node("h3", scalar(source.title) || name));
+  const summary = scalar(source.summary);
+  if (summary) metrics.append(node("p", summary));
+  appendUpdated(metrics, source);
+  metrics.append(grid);
 }
 
 function appendSourceDetails(name, source) {
@@ -612,19 +656,20 @@ function showStatus(status) {
   byId("queue-items").replaceChildren();
   byId("metrics").replaceChildren();
   const failed = !status || status.reachable === false;
-  if (!failed) {
+  if (status) {
     const supported = status.schema === undefined || status.schema === 1;
-    for (const group of ["sources", "hosts", "venues"]) {
+    const groups = failed ? ["sources"] : ["sources", "hosts", "venues"];
+    for (const group of groups) {
       for (const [key, source] of Object.entries(status[group] || {})) {
         if (source == null) continue;
         const name = group === "sources" ? key : source.name;
-        // The LAN viewer folds upstream sources into venue details.
+        // Viewer-only mode folds upstream sources into venue details.
         const data = group === "sources" ? source : group === "venues" ? source.details : null;
         const kind = supported && appendSourceDetails(name, data);
-        let state = source.state || source.status;
+        let state = typeof source === "string" ? source : scalar(source.state) || scalar(source.status);
         if (kind && (!state || state === "unknown")) state = kind;
         const panel = card(name, state || "Unknown");
-        if (source.updated_at != null) panel.append(node("p", "Updated " + source.updated_at));
+        appendUpdated(panel, source);
         list.append(panel);
       }
     }
@@ -632,8 +677,12 @@ function showStatus(status) {
   filterQueue(queueFilter);
   byId("telemetry").hidden = !byId("metrics").childElementCount;
   const count = list.childElementCount;
-  byId("count").textContent = failed ? "—" : count;
-  if (!count) list.append(node("p", failed ? "LAN status unavailable." : "No LAN sources reported."));
+  byId("count").textContent = failed && !count ? "—" : count;
+  if (status?.reachable === false) {
+    list.append(node("p", "LAN viewer offline. Host and venue status unavailable."));
+  } else if (!count) {
+    list.append(node("p", failed ? "LAN status unavailable." : "No LAN sources reported."));
+  }
 }
 
 async function read(path) {
@@ -737,21 +786,25 @@ class _HubServer(ThreadingHTTPServer):
         self.cache_ttl = cache_ttl
         self.probe_timeout = timeout
         self.viewer = None
-        if snapshot_dir is None and lan_viewer_url is not None:
+        if lan_viewer_url is not None:
             self.viewer = orbit_lan_viewer.LanViewerClient(
-                _viewer_base(lan_viewer_url), timeout=timeout, cache_ttl=cache_ttl)
+                _viewer_base(lan_viewer_url), timeout=timeout, cache_ttl=cache_ttl,
+                separate_sources=snapshot_dir is not None)
         self._lock = threading.Lock()
         self._cached = None
         self._expires = 0
         self.started = time.monotonic()
         super().__init__(address, _HubHandler)
 
+    def _lan_options(self, force):
+        return {
+            "snapshot_dir": self.snapshot_dir, "timeout": self.probe_timeout,
+            "lan_viewer_url": self.viewer.base_url if self.viewer else None,
+            "lan_fetcher": lambda url, timeout: self.viewer.summary(force=force),
+        }
+
     def status(self, *, force=False):
-        if self.snapshot_dir is not None:
-            return load_snapshot_dir(self.snapshot_dir)
-        if self.viewer is not None:
-            return self.viewer.summary(force=force)
-        return _empty_status()
+        return _lan_status(**self._lan_options(force)) or _empty_status()
 
     def fleet(self, refresh):
         # Coalesce simultaneous dashboard requests. The viewer has its own lock
@@ -760,11 +813,7 @@ class _HubServer(ThreadingHTTPServer):
             if not refresh and self._cached is not None and time.monotonic() < self._expires:
                 return self._cached
             profiles = orbit_remotes.load_profiles(self.remotes_path)
-            self._cached = aggregate_fleet(
-                profiles, snapshot_dir=self.snapshot_dir, timeout=self.probe_timeout,
-                lan_viewer_url=self.viewer.base_url if self.viewer else None,
-                lan_fetcher=lambda url, timeout: self.status(force=refresh),
-            )
+            self._cached = aggregate_fleet(profiles, **self._lan_options(refresh))
             self._expires = time.monotonic() + self.cache_ttl
             return self._cached
 
@@ -782,15 +831,42 @@ def create_hub_server(
     return _HubServer((host, port), remotes_path, lan_viewer_url, snapshot_dir, cache_ttl, timeout)
 
 
+def _publish_snapshot(directory: str, name: str, input_file: Path | None) -> None:
+    if input_file is None:
+        raw = sys.stdin.buffer.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError("Snapshot input exceeds size limit.")
+    else:
+        with _directory(input_file.parent) as parent:
+            raw = _read_file(parent, input_file.name, MAX_RESPONSE_BYTES)
+    target = write_snapshot_atomic(directory, name, json.loads(raw.decode("utf-8")))
+    result = {"ok": True, "name": name, "path": str(target), "bytes": target.stat().st_size}
+    print(json.dumps(orbit_lan_viewer.redact_value(result), separators=(",", ":")))
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Serve the read-only Orbit fleet dashboard.")
+    parser = argparse.ArgumentParser(
+        description="Serve the read-only Orbit fleet dashboard or publish a local snapshot.")
     parser.add_argument("--host", default=DEFAULT_HUB_HOST, help="bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=DEFAULT_HUB_PORT, help="listen port (default 8080)")
     parser.add_argument("--remotes", type=Path, help="private remotes JSON file")
     parser.add_argument("--lan-viewer-url", help="loopback or private LAN viewer base URL")
-    parser.add_argument("--snapshot-dir", type=Path, help="snapshot directory, overrides the viewer")
+    parser.add_argument("--snapshot-dir", type=Path, help="local snapshots override matching viewer sources")
     parser.add_argument("--cache-ttl", type=float, default=DEFAULT_CACHE_TTL, help="cache lifetime in seconds")
+    parser.add_argument("--publish-snapshot", nargs=2, metavar=("DIR", "NAME"),
+                        help="publish a redacted JSON snapshot and exit")
+    parser.add_argument("--input", type=Path, metavar="FILE",
+                        help="snapshot JSON object (default stdin, max 256 KiB)")
     args = parser.parse_args()
+    if args.publish_snapshot:
+        directory, name = args.publish_snapshot
+        try:
+            _publish_snapshot(directory, name, args.input)
+        except (OSError, ValueError, OverflowError, RecursionError):
+            parser.error("Cannot publish snapshot. Check the directory, source name and JSON object (max 256 KiB).")
+        return
+    if args.input is not None:
+        parser.error("--input requires --publish-snapshot.")
     try:
         server = create_hub_server(
             args.host, args.port, remotes_path=args.remotes, lan_viewer_url=args.lan_viewer_url,

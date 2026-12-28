@@ -44,6 +44,7 @@ OFFLINE = {
     "db_integrity": "database", "db_permissions": "database", "stale_sessions": "sessions",
     "orphaned_worktrees": "worktrees", "harnesses": "harnesses", "shared_servers": "harnesses",
     "forgejo_token": "integrations", "lan_viewer_config": "integrations", "web_assets": "web",
+    "module_shadowing": "installation",
 }
 
 
@@ -69,6 +70,8 @@ class DoctorTests(unittest.TestCase):
         }))
         self.forgejo = stack.enter_context(patch.object(doctor.forgejo, "ForgejoClient"))
         self.viewer = stack.enter_context(patch.object(doctor.lan_viewer, "LanViewerClient"))
+        self.lib = self.root / "orbit_lib"
+        self.lib.mkdir()
         self.web = self.root / "web"
         (self.web / "vendor").mkdir(parents=True)
         for name in ("index.html", "app.js", "app.css", "vendor/xterm.js",
@@ -78,6 +81,7 @@ class DoctorTests(unittest.TestCase):
     def report(self, **options):
         options.setdefault("db_path", self.path)
         options.setdefault("web_root", self.web)
+        options.setdefault("repo_root", self.root)
         return doctor.run_doctor(self.db, **options)
 
     def check(self, name, status, **options):
@@ -99,7 +103,7 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(set(report), {"ok", "checked_at", "summary", "checks"})
         self.assertIs(report["ok"], True)
         self.assertIs(type(report["checked_at"]), int)
-        self.assertEqual(report["summary"], {"ok": 9, "warn": 0, "fail": 0, "total": 9})
+        self.assertEqual(report["summary"], {"ok": 10, "warn": 0, "fail": 0, "total": 10})
         self.assertEqual({row["id"]: row["category"] for row in report["checks"]}, OFFLINE)
         for row in report["checks"]:
             self.assertEqual(set(row), {"id", "category", "status", "message", "remediation"})
@@ -115,6 +119,39 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(rows[name]["status"], "ok")
             self.assertIn("skipped", rows[name]["message"].lower())
         self.assertEqual(rows["web_assets"]["status"], "ok")
+        self.assertEqual(rows["module_shadowing"]["status"], "ok")
+
+    def test_module_shadowing_clean_root(self):
+        (self.lib / "orbit_db.py").touch()
+        (self.web / "orbit_db.py").touch()
+        for directory in (self.root, self.lib):
+            (directory / "helper.py").touch()
+            (directory / "orbit_db.py.bak").touch()
+        self.check("module_shadowing", "ok")
+
+    def test_module_shadowing_reports_only_sorted_filenames_without_changes(self):
+        names = ("orbit_worktrees.py", "orbit_auth.py")
+        for name in names:
+            (self.lib / name).touch()
+            (self.root / name).write_text("# stale copy", encoding="utf-8")
+        (self.root / "orbit_ctl.py").touch()
+        report = self.report()
+        row, = [row for row in report["checks"] if row["id"] == "module_shadowing"]
+        self.assertFalse(report["ok"])
+        self.assertEqual(row["status"], "fail")
+        self.assertEqual(row["message"], "orbit_auth.py, orbit_worktrees.py")
+        self.assertIn("remove", row["remediation"].lower())
+        self.assertIn("re-extract", row["remediation"].lower())
+        self.assertNotIn(str(self.root), json.dumps(report))
+        self.assertNotIn(str(self.root), doctor.format_doctor_report(report))
+        for name in names:
+            self.assertEqual((self.root / name).read_text(encoding="utf-8"), "# stale copy")
+
+    def test_module_shadowing_allows_distinct_root_entrypoints(self):
+        (self.lib / "orbit_doctor.py").touch()
+        for name in ("orbit_ctl.py", "orbit_hub.py", "orbit_workspace.py", "orbit_runtimes.py"):
+            (self.root / name).touch()
+        self.check("module_shadowing", "ok")
 
     def test_corrupt_database_does_not_cancel_other_checks(self):
         path = self.root / "corrupt.sqlite3"
@@ -276,7 +313,7 @@ class DoctorTests(unittest.TestCase):
     def test_offline_never_constructs_clients_or_opens_sockets(self):
         with patch("socket.socket") as socket:
             for options in ({}, {"check_network": False}):
-                self.assertEqual(self.report(**options)["summary"]["total"], 9)
+                self.assertEqual(self.report(**options)["summary"]["total"], 10)
             socket.assert_not_called()
         self.forgejo.assert_not_called()
         self.viewer.assert_not_called()
@@ -285,7 +322,7 @@ class DoctorTests(unittest.TestCase):
         self.forgejo.return_value.status.return_value = {"reachable": True}
         self.viewer.return_value.summary.return_value = {"reachable": True}
         report = self.report(check_network=True)
-        self.assertEqual(report["summary"], {"ok": 11, "warn": 0, "fail": 0, "total": 11})
+        self.assertEqual(report["summary"], {"ok": 12, "warn": 0, "fail": 0, "total": 12})
         self.assertEqual({row["id"] for row in report["checks"]} - OFFLINE.keys(),
                          {"forgejo_reachability", "lan_viewer_reachability"})
         self.forgejo.assert_called_once_with(**doctor.forgejo.load_config())
@@ -307,7 +344,7 @@ class DoctorTests(unittest.TestCase):
         self.path.chmod(0o644)
         report = self.report()
         output = doctor.format_doctor_report(report)
-        for part in ("[FAIL]", "9 checks", "7 OK", "1 WARN", "1 FAIL"):
+        for part in ("[FAIL]", "10 checks", "8 OK", "1 WARN", "1 FAIL"):
             self.assertIn(part, output.splitlines()[0])
         for row in report["checks"]:
             self.assertIn(f"[{row['status'].upper()}] {row['id']}", output)
