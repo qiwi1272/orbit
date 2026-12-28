@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101822">
+  <title>Orbit</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/panels.css">
+  <link rel="stylesheet" href="/static/board_tools.css">
+  <link rel="stylesheet" href="/static/deck_ux.css">
+  <link rel="stylesheet" href="/static/workspace_ops.css">
+  <link rel="stylesheet" href="/static/search_ui.css">
+  <link rel="stylesheet" href="/static/portable_ui.css">
+  <link rel="stylesheet" href="/static/fleet_ui.css">
+  <link rel="stylesheet" href="/static/host_switcher.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="orbit" viewBox="0 0 32 32">
+      <path d="M18 3a13 13 0 1 0 11 11" stroke-width="2.4"/>
+      <circle cx="16" cy="16" r="4.4" fill="currentColor" stroke="none"/>
+      <circle cx="26" cy="6" r="4" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 19V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1ZM3 10h18"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="one" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></symbol>
+    <symbol id="grid" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></symbol>
+    <symbol id="split" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M13 4v16M13 12h9"/></symbol>
+    <symbol id="user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-8 16-8 16 0"/></symbol>
+    <symbol id="network" viewBox="0 0 24 24"><path d="M2 8q10-9 20 0M5 12q7-7 14 0M8 16q4-4 8 0M12 20h.01"/></symbol>
+    <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4M8 21h8"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0 0 5m0-11v6h-6"/></symbol>
+    <symbol id="group" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <symbol id="terminal" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m8 0h8"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6m0 6 7-7"/></symbol>
+    <symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+    <symbol id="send" viewBox="0 0 24 24"><path d="m21 3-6 18-4-8-8-4zM11 13 21 3"/></symbol>
+    <symbol id="return" viewBox="0 0 24 24"><path d="M20 5v10H4m5-5-5 5 5 5"/></symbol>
+    <symbol id="board" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h4"/></symbol>
+    <symbol id="collect" viewBox="0 0 24 24"><path d="m8 15 4 4 4-4M12 19V9M3 4v2q0 5 9 5 9 0 9-5V4M12 5v4"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  </svg>
+
+  <button id="shade" aria-label="Close projects" tabindex="-1"></button>
+  <aside id="rail" aria-label="Project navigation">
+    <header class="bar">
+      <svg class="logo"><use href="#orbit"/></svg>
+      <strong>Orbit</strong>
+      <button class="icon toggle-rail" title="Hide projects" aria-label="Hide projects"><svg><use href="#panel"/></svg></button>
+    </header>
+    <div class="section-title">Projects
+      <button class="icon" id="new-project" title="New project" aria-label="New project" data-write disabled><svg><use href="#plus"/></svg></button>
+    </div>
+    <nav id="projects" aria-label="Projects and chats"></nav>
+    <footer>
+      <span id="connection" role="status">Connecting…</span>
+      <button class="icon" id="refresh-button" title="Refresh" aria-label="Refresh"><svg><use href="#refresh"/></svg></button>
+    </footer>
+  </aside>
+
+  <main>
+    <header class="bar" id="toolbar">
+      <button class="icon toggle-rail" title="Show projects" aria-label="Show projects"><svg><use href="#panel"/></svg></button>
+      <button id="switch" title="Switch chat (Ctrl+K)" aria-label="Switch chat" disabled>
+        <svg><use href="#search"/></svg><span>Switch chat</span><kbd>Ctrl K</kbd>
+      </button>
+      <div id="views" role="group" aria-label="View">
+        <button data-view="one" aria-label="Single Tab" title="Single Tab" aria-pressed="true"><svg><use href="#one"/></svg><span>Single Tab</span></button>
+        <button data-view="grid" aria-label="2×2 Grid" title="2×2 Grid" aria-pressed="false"><svg><use href="#grid"/></svg><span>2×2 Grid</span></button>
+        <button data-view="split" aria-label="Coordinator Split" title="Coordinator Split" aria-pressed="false"><svg><use href="#split"/></svg><span>Coordinator Split</span></button>
+      </div>
+      <button id="lan-status" disabled><svg><use href="#monitor"/></svg><span>LAN</span></button>
+      <button id="forgejo" disabled><svg><use href="#network"/></svg><span>Forgejo</span></button>
+      <button id="search-all" disabled><svg><use href="#search"/></svg><span>Search</span></button>
+      <button id="doctor" disabled><svg><use href="#board"/></svg><span>Doctor</span></button>
+      <button id="portable" disabled><svg><use href="#collect"/></svg><span>Backup</span></button>
+      <button id="fleet" disabled><svg><use href="#network"/></svg><span>Fleet</span></button>
+      <button id="account" disabled><svg><use href="#user"/></svg><span>Accounts</span><b></b></button>
+      <button id="host" disabled><svg><use href="#monitor"/></svg><span>Orbit</span></button>
+    </header>
+    <div id="observer" role="status" hidden>Observer · Read-only access. Pair with a controller token to send input or make changes.</div>
+    <div id="notice" class="error" role="alert" hidden><span></span><button class="icon" aria-label="Dismiss"><svg><use href="#close"/></svg></button></div>
+    <section id="workspace" aria-label="Workspace">
+      <header id="context"></header>
+      <div id="stage"><div class="empty">Connecting to Orbit…</div></div>
+    </section>
+  </main>
+
+  <template id="welcome">
+    <div class="empty">
+      <svg class="art" viewBox="0 0 240 146" aria-hidden="true">
+        <g transform="translate(120 73) rotate(-23)">
+          <ellipse rx="112" ry="41" stroke-dasharray="3 5"/>
+          <ellipse rx="90" ry="30"/>
+          <circle r="62"/><circle r="48"/>
+          <circle cx="-90" r="5" class="planet"/><circle cx="62" r="4" class="planet"/>
+          <circle cy="-62" r="2.5" class="planet"/>
+        </g>
+        <circle cx="120" cy="73" r="36" class="core"/>
+        <use href="#orbit" x="100" y="53" width="40" height="40"/>
+      </svg>
+      <h1></h1><p></p><div class="actions"></div>
+    </div>
+  </template>
+  <template id="pane">
+    <article class="pane">
+      <header>
+        <svg><use href="#terminal"/></svg>
+        <span class="pane-role"></span><strong class="truncate"></strong>
+        <span class="state"></span>
+        <button class="icon repaint" aria-label="Repaint terminal" title="Repaint terminal (SIGWINCH)" data-write><svg><use href="#refresh"/></svg></button>
+        <button class="icon stop" aria-label="Stop session" title="Stop session" data-write><svg><use href="#stop"/></svg></button>
+        <button class="icon expand" aria-label="Open in single tab" title="Open in single tab"><svg><use href="#expand"/></svg></button>
+      </header>
+      <div class="screen"></div>
+      <form class="line">
+        <svg><use href="#terminal"/></svg>
+        <input autocomplete="off" spellcheck="false" autocapitalize="off" data-write disabled>
+        <button type="button" title="Interrupt (Ctrl+C)" data-write disabled>^C</button>
+        <button class="primary" aria-label="Send input" title="Send input (Enter)" data-write disabled><svg><use href="#return"/></svg></button>
+      </form>
+    </article>
+  </template>
+  <template id="deck">
+    <div class="deck">
+      <div class="primary-pane"></div>
+      <div class="workers"></div>
+      <form class="composer">
+        <header><svg><use href="#send"/></svg><strong>Dispatch</strong><select aria-label="Dispatch target" data-write></select></header>
+        <textarea rows="2" required maxlength="8192" aria-label="Message" placeholder="Message all workers…" data-write></textarea>
+        <div><span class="feedback" role="status"></span><button class="primary" data-write>Send</button></div>
+      </form>
+      <section class="board">
+        <header><svg><use href="#board"/></svg><strong>Shared board</strong>
+          <button class="collect" data-write><svg><use href="#collect"/></svg>Collect handoffs → Coordinator</button>
+        </header>
+        <ol role="log" aria-label="Group events"></ol>
+      </section>
+    </div>
+  </template>
+
+  <dialog id="pair" aria-labelledby="pair-title">
+    <form autocomplete="off">
+      <svg class="logo"><use href="#orbit"/></svg>
+      <h2 id="pair-title">Pair with Orbit</h2>
+      <p>Enter the controller or observer token printed by orbitd on the host.</p>
+      <label>Pairing token<input type="password" autocomplete="off" autofocus required spellcheck="false"></label>
+      <p class="error" role="alert"></p>
+      <button class="primary">Pair device</button>
+    </form>
+  </dialog>
+  <dialog id="modal" aria-labelledby="modal-title">
+    <header><h2 id="modal-title"></h2>
+      <button class="icon" aria-label="Close"><svg><use href="#close"/></svg></button>
+    </header>
+    <div id="content"></div>
+  </dialog>
+  <dialog id="finder" aria-label="Switch chat">
+    <header><svg><use href="#search"/></svg><input autofocus type="search" placeholder="Search chats, groups or projects…" aria-label="Search chats" autocomplete="off"><kbd>Esc</kbd></header>
+    <div id="results"></div>
+  </dialog>
+  <noscript>Enable JavaScript to connect to Orbit.</noscript>
+</body>
+</html>

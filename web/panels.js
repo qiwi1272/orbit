@@ -1,0 +1,246 @@
+// Orbit workspace panels. All requests go through the host's same-origin client.
+export function ciStateTone(state) {
+  switch (String(state).trim().toLowerCase()) {
+    case "success": case "passed": case "ok":
+      return "ok";
+    case "pending": case "queued": case "waiting": case "running": case "in_progress": case "warning":
+      return "warn";
+    case "error": case "failure": case "failed": case "timed_out":
+      return "bad";
+    default:
+      return "muted";
+  }
+}
+
+function badge(node, text, tone = "muted") {
+  return node("span", "panel-badge panel-" + tone, text);
+}
+
+function frame(node, icon, button, title, symbol, refresh) {
+  const element = node("section", "orbit-panel");
+  const toolbar = node("div", "panel-row panel-toolbar");
+  const info = node("div", "panel-row panel-info");
+  const reload = button("Refresh", () => refresh(true), "", "refresh");
+  const body = node("div", "panel-body");
+  info.setAttribute("aria-live", "polite");
+  toolbar.append(icon(symbol), node("h2", "", title), info, reload);
+  element.append(toolbar, body);
+  return {element, info, reload, body};
+}
+
+function list(node, title, items = [], render) {
+  const section = node("section", "panel-list");
+  section.append(node("h4", "", title + " · " + items.length));
+  if (items.length) {
+    const rows = node("ul");
+    for (const item of items) {
+      const row = node("li");
+      row.append(...render(item));
+      rows.append(row);
+    }
+    section.append(rows);
+  }
+  return section;
+}
+
+function repoCard(node, repo) {
+  const card = node("article", "panel-card");
+  const heading = node("div", "panel-row");
+  heading.append(node("h3", "", repo.repo),
+    badge(node, "CI · " + (repo.ci_state || "unknown"), ciStateTone(repo.ci_state)));
+  card.append(heading);
+  if (repo.error) card.append(node("p", "error", repo.error));
+
+  const head = repo.head;
+  const ref = node("div", "panel-row panel-ref");
+  ref.append(node("code", "", repo.default_branch || "HEAD"));
+  if (head) {
+    const sha = node("code", "accent", head.short_sha);
+    sha.title = head.sha;
+    ref.append(sha, node("span", "", head.message.split(/\r?\n/, 1)[0]), node("small", "", head.author));
+  } else {
+    ref.append(node("small", "", "HEAD unavailable"));
+  }
+  card.append(ref,
+    list(node, "Checks", repo.checks, check => [
+      badge(node, check.state, ciStateTone(check.state)),
+      node("span", "", check.context), node("small", "", check.description)
+    ]),
+    list(node, "Open pull requests", repo.open_prs, pr => [
+      node("code", "accent", "#" + pr.number), node("span", "", (pr.draft ? "Draft · " : "") + pr.title),
+      node("small", "", [pr.user, pr.head].filter(Boolean).join(" · "))
+    ]),
+    list(node, "Recent runs", repo.runs, run => [
+      badge(node, run.status, ciStateTone(run.status)), node("span", "", run.title || "Run #" + run.id),
+      node("code", "muted", run.commit_sha?.slice(0, 8))
+    ]));
+  return card;
+}
+
+export function createForgejoPanel({request, node, icon, button}) {
+  const {element, info, reload, body} = frame(node, icon, button, "Forgejo", "network", refresh);
+  body.classList.add("panel-repos");
+
+  async function refresh(force = false) {
+    if (reload.disabled) return;
+    reload.disabled = true;
+    info.replaceChildren(badge(node, "Checking…"));
+    body.replaceChildren();
+    try {
+      const data = await request(force ? "/api/forgejo/summary?refresh=1" : "/api/forgejo/summary");
+      info.replaceChildren(node("code", "", data.base_url));
+      if (!data.configured) {
+        info.append(badge(node, "Not configured", "warn"));
+        const setup = node("p", "panel-message", "On the Orbit host, create the token file and restrict access.");
+        setup.append(node("code", "panel-command", "chmod 600 ~/.orbit-agy/forgejo.token"),
+          "Save a read-only Forgejo token in that file, then refresh.");
+        body.append(setup);
+        return;
+      }
+      info.append(data.reachable ? badge(node, "Reachable", "ok") : badge(node, "Unreachable", "bad"));
+      if (data.fetched_at) {
+        info.append(node("small", "", "Fetched " + new Date(data.fetched_at * 1000).toLocaleTimeString()));
+      }
+      if (data.error) body.append(node("p", "panel-message error", data.error));
+      if (!data.repos.length && !data.error) body.append(node("p", "", "No repositories to show."));
+      for (const repo of data.repos) body.append(repoCard(node, repo));
+    } catch (error) {
+      info.replaceChildren(badge(node, "Unavailable", "bad"));
+      body.replaceChildren(node("p", "error", error.message));
+    } finally {
+      reload.disabled = false;
+    }
+  }
+  return {element, refresh};
+}
+
+function preview(node, text) {
+  const pre = node("pre", "", text);
+  pre.tabIndex = 0;
+  return pre;
+}
+
+function inspection(node, tree) {
+  const result = node("div", "panel-inspection");
+  result.append(list(node, "Commits ahead of " + tree.base_ref, tree.commits, commit => [
+    node("code", "accent", commit.short_sha), node("span", "", commit.subject)
+  ]));
+  if (tree.status_short) result.append(preview(node, tree.status_short));
+  result.append(node("h4", "", "Diff stat"), preview(node, tree.diff_stat || "No changes"));
+
+  // Match the daemon's byte limit even if it sends a larger patch.
+  const bytes = new Uint8Array(65536);
+  const {read, written} = new TextEncoder().encodeInto(tree.patch, bytes);
+  const truncated = tree.patch_truncated || read < tree.patch.length;
+  const patch = node("details");
+  patch.append(node("summary", "", truncated ? "Patch preview (truncated)" : "Patch preview"),
+    preview(node, new TextDecoder().decode(bytes.subarray(0, written)) || "No patch"));
+  result.append(patch);
+  return result;
+}
+
+export function createWorktreesPanel({request, node, icon, button, project, writable, onNotice}) {
+  const {element, info, reload, body} = frame(node, icon, button, "Worktrees", "folder", refresh);
+
+  function worktreeCard(tree) {
+    // Dot segments would navigate away from the worktrees route even when encoded.
+    if (!tree.name || tree.name === "." || tree.name === "..") return node("p", "error", "Invalid worktree name.");
+    const name = encodeURIComponent(tree.name);
+    const card = node("article", "panel-card panel-worktree");
+    const heading = node("div", "panel-row");
+    const title = node("h3", "", tree.branch || "Detached HEAD");
+    title.title = tree.path;
+    heading.append(title, badge(node, tree.ahead + " ahead", tree.ahead ? "ok" : "muted"));
+    if (tree.behind) heading.append(badge(node, tree.behind + " behind", "warn"));
+    const state = node("span");
+    heading.append(state);
+    if (tree.orphaned) heading.append(badge(node, "Orphaned", "warn"));
+    const ref = node("div", "panel-row panel-ref");
+    ref.append(node("code", "accent", tree.short_sha), node("code", "", tree.name));
+    if (tree.session_id) ref.append(node("small", "", `Session #${tree.session_id} · ${tree.session_state}`));
+    if (tree.changed_files) ref.append(node("small", "", tree.changed_files + " changed"));
+    if (tree.untracked_files) ref.append(node("small", "", tree.untracked_files + " untracked"));
+
+    const actions = node("div", "panel-row panel-actions");
+    const details = node("div", "panel-details");
+    const inspect = button("Inspect", inspectTree, "", "search");
+    inspect.setAttribute("aria-expanded", "false");
+    const remove = button("Remove", removeTree, "stop", null, true);
+    actions.append(inspect, remove);
+    card.append(heading, ref, actions, details);
+    let clean = tree.dirty === false && !tree.changed_files && !tree.untracked_files;
+    updateState();
+
+    function updateState() {
+      state.textContent = clean ? "Clean" : "Dirty";
+      state.className = "panel-badge " + (clean ? "panel-ok" : "panel-warn");
+      // A later role upgrade must not enable removal of a dirty checkout.
+      if (!clean) delete remove.dataset.write;
+      remove.disabled = !clean || !writable();
+      remove.title = clean ? "Remove checkout and keep branch" : "Resolve local changes before removing";
+    }
+
+    async function inspectTree() {
+      if (inspect.disabled || reload.disabled) return;
+      if (inspect.getAttribute("aria-expanded") === "true") {
+        details.replaceChildren();
+        inspect.setAttribute("aria-expanded", "false");
+        return;
+      }
+      inspect.disabled = remove.disabled = true;
+      details.replaceChildren(node("p", "", "Loading diff…"));
+      try {
+        const {worktree} = await request(`/api/projects/${project.id}/worktrees/${name}/diff`);
+        clean = clean && worktree.dirty === false;
+        details.replaceChildren(inspection(node, worktree));
+        inspect.setAttribute("aria-expanded", "true");
+      } catch (error) {
+        details.replaceChildren(node("p", "error", error.message));
+      } finally {
+        inspect.disabled = false;
+        updateState();
+      }
+    }
+
+    async function removeTree() {
+      if (!clean || !writable() || inspect.disabled || reload.disabled) return;
+      const warning = tree.session_id ? `\nSession #${tree.session_id} is ${tree.session_state}.` : "";
+      if (!window.confirm(`Remove worktree "${tree.name}"? The branch will be kept.${warning}`)) return;
+      reload.disabled = inspect.disabled = remove.disabled = true;
+      body.inert = true;
+      info.replaceChildren(node("span", "", "Removing " + tree.name + "…"));
+      try {
+        await request(`/api/projects/${project.id}/worktrees/${name}`, null, "DELETE");
+      } catch (error) {
+        onNotice?.(error.message);
+      } finally {
+        body.inert = reload.disabled = false;
+        await refresh();
+      }
+    }
+    return card;
+  }
+
+  async function refresh() {
+    if (!project) {
+      body.replaceChildren(node("p", "", "Select a project to view its worktrees."));
+      return;
+    }
+    if (reload.disabled) return;
+    reload.disabled = true;
+    info.replaceChildren(node("strong", "", project.name), node("span", "", "Loading…"));
+    body.replaceChildren();
+    try {
+      const {worktrees} = await request(`/api/projects/${project.id}/worktrees`);
+      info.replaceChildren(node("strong", "", project.name), badge(node, worktrees.length));
+      body.replaceChildren(...worktrees.map(worktreeCard));
+      if (!worktrees.length) body.append(node("p", "", "No Orbit worktrees in this project."));
+    } catch (error) {
+      info.replaceChildren(node("strong", "", project.name), badge(node, "Unavailable", "bad"));
+      body.replaceChildren(node("p", "error", error.message));
+    } finally {
+      reload.disabled = false;
+    }
+  }
+  return {element, refresh};
+}

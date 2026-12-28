@@ -1,5 +1,103 @@
 # Changes
 
+## 0.15.0 · 2026-12-27
+
+One [local daemon](README.md#try-workspace) still gives you a complete
+Workspace. You can now switch between project hosts from one browser,
+monitor them from a separate dashboard and move Orbit records between them.
+
+- Choose from four [runtime bundles](docs/runtimes.md) — `daemon`,
+  `workspace`, `hub` and `accounts`. `orbit_runtimes.py` verifies module
+  boundaries, exports SHA-256 manifests and generates systemd units for
+  the three web services.
+- Run the standalone [Workspace](docs/guide.md#switch-between-daemons)
+  with `orbit_workspace.py`. The **Host Switcher** shows the active host
+  and role. The router scopes pairing cookies to each host and warns
+  when the daemon ID changes or the connection drops.
+- Save [remote daemon profiles](docs/remote-dev.md) in a private file.
+  Review the generated SSH command, start the tunnel yourself and select
+  the forwarded endpoint with `orbit-ctl --profile`.
+- Check or start [shared Codex and AGY servers](docs/guide.md#shared-servers)
+  from **Fleet** or `orbit-ctl shared`. Review estimated worker capacity
+  and use named Codex profiles (`-p`) for interactive sessions.
+- Inspect daemon identity, role and features with `orbit-ctl capabilities`.
+  Compare active sessions with `orbit-ctl fleet` or run the read-only
+  [Fleet Hub](docs/fleet-hub.md) with `orbit_hub.py`.
+- Use [Backup & Restore](docs/guide.md#portable-backup-and-restore) to
+  export redacted `schema: 1` JSON, remap directory prefixes and preview
+  a merge or replacement. Restored sessions start in the exited state.
+- Set up coordinators with `orbit-ctl install-kit` and check the target,
+  group and capacity with `orbit-ctl context`. The daemon and Workspace
+  bundles include the [Orbit skill](skills/orbit/SKILL.md) and its CLI
+  reference.
+- Follow [group activity](docs/guide.md#follow-the-work) on the selected
+  daemon with batch progress, health checks, search, timelines, redacted
+  log downloads and handoff digests. **Doctor** now checks shared servers.
+- Orbit now waits half a second between pasting a Codex prompt and sending Enter.
+  Audited wave cherry-picks preserve SSH and GPG signing settings and
+  support an explicit `no_gpg_sign` option.
+- Keep [Forgejo monitoring](docs/guide.md#read-only-panels) opt-in with
+  empty server and repository defaults. Set `ORBIT_FORGEJO_URL` and
+  `ORBIT_FORGEJO_REPOS` to enable it. Forgejo VPN exclusion requires
+  `ORBIT_MULLVAD_EXCLUDE=1`. Public examples use generic hosts, paths and
+  repository names. Release checks cover private identifiers and bundle hashes.
+
+**Upgrading from 0.14.1** — Back up [local data](docs/guide.md#storage-and-verification)
+first. The 0.15.0 CLI lacks the older `--token-file` option. For a paired
+daemon, use [browser pairing](docs/guide.md#personal-lan-access) and keep
+the startup terminal private. Check the [LAN viewer's routing](docs/guide.md#read-only-panels)
+separately from Forgejo before using a non-loopback address.
+
+## 0.14.1 · 2026-12-27
+
+- Start with a [local shell](README.md#try-workspace) and follow a sample
+  bug fix through Coordinator Split, the shared board and a
+  [Git patch preview](docs/guide.md#review-a-worker-change).
+- Refresh the desktop screenshots for plan dates, quota readings and
+  sign-in. The examples use fictional accounts.
+- Separate the [v1 plans](docs/roadmap.md) for Git and file management
+  from the features available today.
+
+This documentation release updates the reported version. The runtime
+behavior and database schema are unchanged from 0.14.0.
+
+## 0.14.0 · 2026-12-27
+
+**Orbit Workspace** brings local terminals, worker groups and Git worktrees
+to the browser. Start with [a local shell](README.md#try-workspace).
+
+- Launch Workspace from the desktop panel or run `python3 -I orbitd.py`.
+  Switch between interactive `agy`, `codex` and shell sessions. The terminal
+  restores Codex screen and mouse modes after scrollback rolls over.
+- Dispatch prompts to a coordinator or workers, recall prompts, filter the
+  shared board and collect handoffs. Orbit sends Enter separately for `agy`
+  and `codex` and adds effort controls to group and worker dialogs.
+- Run up to 12 structured tasks in a batch with up to four running at once.
+  Track activity, group health and pending handoffs from the browser or
+  `orbit_ctl.py`.
+- Give interactive workers separate Git checkouts. Inspect changes and
+  preview removal of clean orphaned worktrees while keeping branches.
+  `orbit_waves.py` checks file ownership and supports audited cherry-picks.
+- Search projects, groups, sessions and board events. Review group timelines,
+  download redacted terminal logs and save Markdown handoff snapshots.
+- Reconcile stale sessions at startup and relaunch exited sessions in a
+  surviving directory. Archive and restore groups and projects in **Manage**.
+- Check the host with **Doctor**. The read-only status panels show Forgejo
+  CI, pull requests and LAN host data. The LAN viewer defaults to a local
+  tunnel at `http://127.0.0.1:8080`.
+- Pair your own devices as controllers or read-only observers with optional
+  LAN access. The daemon reports the location of private credential files.
+
+**Upgrading from 0.13** — Back up your local database first. Orbit adds
+Workspace tables to the existing account database on first open. Keep the
+bundled `web/` directory alongside the Python files.
+
+**Moving from a 0.14 development build** — Set `ORBIT_FORGEJO_URL` and
+`ORBIT_FORGEJO_REPOS` to enable Forgejo. VPN exclusion now requires explicit
+opt-in. For authenticated CLI access, replace `--token` or `ORBIT_TOKEN`
+with `--token-file` or `ORBIT_TOKEN_FILE` and the path to `local.token`.
+See [Workspace setup](docs/guide.md#workspace).
+
 ## 0.13 · 2026-12-18
 
 - Keep the last stale quota amount visible in the account list (e.g. `0.0% (Stale)`) instead of hiding the number, and deduplicate cached conversation headers by `conversation_id` while requiring a confirmed signed-in account match before resuming shared IDs.

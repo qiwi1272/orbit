@@ -12,3 +12,8 @@ settings.json
 *.bundle
 .coverage
 .pytest_cache/
+.agents/
+.orbit-worktrees/
+/dist/
+*.token
+.orbit-auth-*/

@@ -1,18 +1,19 @@
-"""Orbit 0.12 • local Google Antigravity account panel. Python 3.9+."""
+"""Orbit 0.15.0 • Linux account panel and Workspace launcher. Python 3.9+."""
 import argparse
 import re
 import sqlite3
-from contextlib import closing, contextmanager
 from datetime import date, datetime
 import shlex
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import webbrowser
 
 # -I omits the script directory from sys.path. Load only trusted project siblings.
 import importlib.util
@@ -26,6 +27,7 @@ def sibling(name):
     return module
 
 
+db_store = sibling("orbit_db")
 desk = sibling("orbit_checkin")
 chrome = sibling("orbit_chrome")
 launcher = sibling("orbit_launch")
@@ -39,41 +41,32 @@ COMMANDS = {
 }
 
 
+WORKSPACE_PORT = 4780
+
+
+def workspace_listening(port=WORKSPACE_PORT):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def open_workspace_url(url):
+    for name in ("google-chrome", "google-chrome-stable", "chromium"):
+        browser = shutil.which(name)
+        if browser and os.path.isabs(browser) and os.access(browser, os.X_OK):
+            launcher.launch([browser, "--app=" + url])
+            return
+    webbrowser.open(url)
+
+
 def account_file():
-    return Path.home() / ".orbit-agy" / "accounts.sqlite3"
+    return db_store.account_file()
 
 
-@contextmanager
 def open_directory(file):
-    file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not file.exists():
-        file.touch(mode=0o600, exist_ok=True)
-    with closing(sqlite3.connect(file, timeout=0.4)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA secure_delete=ON")
-        db.execute("PRAGMA foreign_keys=ON")
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("CREATE TABLE IF NOT EXISTS accounts("
-                       "id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT, "
-                       "email TEXT COLLATE NOCASE, kind TEXT, UNIQUE(email,kind))")
-            db.execute("CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY,value TEXT)")
-            db.execute("""CREATE TABLE IF NOT EXISTS conversations(
-                account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-                conversation_id TEXT NOT NULL, title TEXT NOT NULL, project_dir TEXT,
-                updated_at INTEGER NOT NULL, PRIMARY KEY(account,conversation_id))""")
-            existing = {row[1] for row in db.execute("PRAGMA table_info(accounts)")}
-            for name, typ in (("plan_end", "TEXT"), ("session_end", "INTEGER"),
-                              ("manual_reset", "INTEGER"), ("last_seen", "INTEGER"),
-                              ("tier", "TEXT"), ("quota_json", "TEXT"),
-                              ("event","TEXT"), ("product","TEXT"), ("source","TEXT"),
-                              ("quota_at","INTEGER"), ("quota_source","TEXT"), ("chrome_profile","TEXT"),
-                              ("program","TEXT"),("in_terminal","INTEGER"),("plan_renew","TEXT")):
-                if name not in existing:
-                    db.execute(f"ALTER TABLE accounts ADD COLUMN {name} {typ}")
-            if "quota_at" not in existing:
-                db.execute("UPDATE accounts SET quota_at=last_seen, quota_source='agy status line' WHERE quota_json IS NOT NULL AND quota_json!='[]'")
-        yield db
+    return db_store.open_directory(file)
 
 
 def span(seconds):
@@ -618,6 +611,8 @@ class AccountPanel:
         add.pack(side="right",padx=7)
         batch=chip(tk,head,"Import list",self.batch)
         batch.pack(side="right")
+        self.workspace_button=chip(tk,head,"Workspace",self.open_workspace)
+        self.workspace_button.pack(side="right",padx=(0,7))
         self.pending=None
         self.review_button=chip(tk,head,"Review usage",self.review_pending)
         tools=tk.Frame(root,bg=BG)
@@ -812,6 +807,7 @@ class AccountPanel:
         self.tip(self.conv_box,"Recent conversation headers cached from the agy status line for this account.")
         self.tip(self.resume_button,"Open this conversation with agy --resume in a terminal. Uses agy's current sign-in.")
         self.tip(self.detach_button,"Open a floating conversation selector window with search and account filtering.")
+        self.tip(self.workspace_button,"Start local Orbit Workspace (127.0.0.1:4780) and open it in your browser.")
         self.tip(more,"Reload saved data, view or clear CLI reports, or close Orbit.")
         self.refresh()
 
@@ -1373,6 +1369,32 @@ class AccountPanel:
             self.note.config(text="Opened agy in a terminal. Uses agy's current sign-in.")
         except (OSError, ValueError, subprocess.SubprocessError):
             self.note.config(text="Could not open agy. Check the executable and your terminal emulator.")
+
+    def open_workspace(self):
+        if self.busy:
+            return
+        url = f"http://127.0.0.1:{WORKSPACE_PORT}/"
+        try:
+            if not workspace_listening(WORKSPACE_PORT):
+                daemon = Path(__file__).resolve().with_name("orbitd.py")
+                if not daemon.is_file():
+                    self.note.config(text="Workspace daemon (orbitd.py) is not installed in this folder.")
+                    return
+                launcher.launch([sys.executable, "-I", str(daemon), "--port", str(WORKSPACE_PORT)])
+                deadline = time.monotonic() + 2.0
+                ready = False
+                while time.monotonic() < deadline:
+                    if workspace_listening(WORKSPACE_PORT):
+                        ready = True
+                        break
+                    time.sleep(0.1)
+                if not ready:
+                    self.note.config(text=f"Could not start Orbit Workspace on 127.0.0.1:{WORKSPACE_PORT}.")
+                    return
+            open_workspace_url(url)
+            self.note.config(text=f"Opened Orbit Workspace at {url} (local only).")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.note.config(text="Could not open Orbit Workspace. Check orbitd.py and your browser.")
 
     def resume_selected(self):
         index = self.conv_box.current()

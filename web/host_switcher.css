@@ -1,0 +1,26 @@
+.host-switcher, .host-alert {
+  display: flex; align-items: center; gap: 7px; min-width: 0;
+  color: var(--text, #eff5fa); font-size: 13px;
+}
+.host-switcher[hidden], .host-alert[hidden] { display: none; }
+.host-switcher > svg { color: var(--mint, #74e3c0); }
+.host-select {
+  min-width: 6rem; max-width: 13rem; padding: 6px 8px;
+  border: 1px solid var(--line, #2a3b4d); border-radius: 7px;
+  color: inherit; background: var(--panel, #182431); text-overflow: ellipsis;
+}
+.host-select:disabled, .host-select option:disabled { color: var(--muted, #aabcd0); }
+.host-alert {
+  padding: 4px 6px 4px 10px; border-left: 3px solid currentColor; border-radius: 6px;
+  color: var(--gold, #ffce73); background: var(--panel, #182431);
+  font-size: 12px; line-height: 1.35; overflow-wrap: anywhere;
+}
+.host-alert button { padding: 6px 9px; color: var(--text, #eff5fa); background: var(--control, #26384a); }
+#toolbar:has(> .host-switcher:not([hidden]) .host-alert:not([hidden])) {
+  flex-wrap: wrap; height: auto; padding-block: 8px;
+}
+@media (max-width: 610px) {
+  .host-switcher, .host-alert { flex-wrap: wrap; }
+  .host-select { max-width: 10rem; }
+  .host-alert { flex-basis: 100%; }
+}

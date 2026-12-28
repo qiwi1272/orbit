@@ -1,9 +1,365 @@
-# Orbit 0.12 for Linux
+# Orbit 0.15.0 for Linux
+
+Start with [a local shell](../README.md#try-workspace) on Linux with
+Python 3.9 or later. All four [runtimes](runtimes.md) use the Python
+standard library. The browser assets ship with the daemon and Workspace.
+
+| Goal | Where to start | What you need |
+| --- | --- | --- |
+| Run a shell or an agent in the browser | [Workspace](#workspace) | A browser and the shell or CLI you want to run |
+| Review a worker's diff | [Worktrees](#review-a-worker-change) | Git and a repository with a commit |
+| Check worker capacity | [Shared servers](#shared-servers) | Codex or AGY installed on the project host |
+| Check a group's activity from a terminal | [Coordination CLI](#coordination-cli) | A running Orbit daemon |
+| Work on a second machine | [Standalone Workspace](#switch-between-daemons) | A daemon on that machine and an SSH forward |
+| Monitor several machines | [Fleet Hub](#monitor-the-fleet) | A private list of daemon profiles |
+| Move Orbit records | [Portable backup and restore](#portable-backup-and-restore) | Controller access and a private location for the export |
+| Track plan dates and quotas | [Desktop panel](#desktop-panel) | Tk and an X11 or XWayland display |
+| Upgrade an existing installation | [Storage and verification](#storage-and-verification) | A private backup of your Orbit directory |
+
+## Workspace
+
+From a full checkout or the `daemon` bundle, start the local daemon.
+
+```sh
+python3 -I orbitd.py
+```
+
+Open [Workspace](http://127.0.0.1:4780/) in a browser. One daemon serves
+the browser client and runs sessions on that host. Keep `web/vendor/`
+with the project for the bundled terminal renderer. In a full checkout
+you can also choose **Workspace** in the desktop panel to start or open
+the daemon. Opening the panel alone does not start it.
+
+To try it without an agent CLI, choose **New project**. Give it a name
+and the absolute path to an existing folder. Select **shell** as the
+default harness and choose **Create project**. Click **+ shell** in the
+project sidebar and run `pwd`. Check the directory before making edits.
+
+The shell runs as the daemon user. The default loopback listener allows
+local control without pairing. Use a trusted single-user host. Never run
+Orbit as root or expose the console through a public proxy. Closing a
+tab leaves sessions running. When running the daemon in the foreground,
+save your work and press **Ctrl+C** in the launching terminal to shut it
+down. Read the [security notes](../SECURITY.md) and
+[pairing instructions](#personal-lan-access) before using another device.
+
+![Coordinator Split with the Atlas project, two worker shells and their handoffs](workspace.png)
+
+The screenshots use a fictional trail guide called Atlas. Its distance
+filter omitted trails exactly 10 km away. The three shell sessions in
+this example were created through the daemon. In the browser, use
+**+ shell** for standalone terminals and the group dialog for agent CLIs.
+
+### Coordinate a group
+
+Use the official, unmodified CLIs and their sign-in flows. Keep credentials
+on the project host. Orbit leaves authentication to each CLI. Never copy
+OAuth state, share seats, automate account rotation or proxy model requests.
+Check the [service boundaries](terms.md) before connecting an agent.
+
+1. Install and sign in to `agy` or `codex` on the host. Choose **+ Group**
+   in the project sidebar, give the group a name and select a coordinator.
+   For a Git repository, choose **Isolate workers in Git worktrees** here
+   if you want separate checkouts.
+2. Choose **Create group**, then **+ Worker**. Give each worker a clear
+   job. In Atlas, one worker reviews the comparison in `trails.py` and
+   another adds a test for a trail at the exact limit.
+3. In **Coordinator Split**, check the **Dispatch** target before sending.
+   For tasks that touch different files, send each assignment to the
+   corresponding worker. Filter the **Shared board** by text or event
+   type and use **Collect handoffs → Coordinator** to pass results back.
+
+### Shared servers
+
+Open **Fleet** on the project host to see the Codex and AGY background
+servers, active sessions, warnings and estimated worker capacity. A
+controller can start a stopped server here. From a terminal, inspect
+first with `python3 -I orbit_ctl.py shared`. Add `--start codex` or
+`--start agy` to request a start. Check available memory again between
+batches. The estimate cannot predict a build's peak memory use.
+
+For interactive Codex workers, leave **Effort** at **Default** to use the
+shared `app-server`. Orbit discovers named profiles from
+`$CODEX_HOME/*.config.toml` (normally `~/.codex/`). Select **Codex profile**
+in the group or worker dialog, or pass `--codex-profile NAME` to
+`orbit-ctl spawn`. This passes `-p NAME` to Codex. An explicit `--effort`
+adds a `-c` override and takes that worker off the shared server.
+The separate `orbit-ctl --profile` option selects a daemon.
+
+### Review a worker change
+
+Each isolated interactive worker gets a checkout under
+`.orbit-worktrees/` starting from the project's current commit. A worker
+will not see uncommitted edits in another checkout. Save and commit any
+shared starting changes before adding workers. A worktree separates edits.
+Each worker still has the filesystem permissions of the daemon user.
+
+![Worktrees showing the one-line distance filter change and its patch preview](worktrees.png)
+
+In **Worktrees**, find the worker's session and select **Inspect**. Expand
+**Patch preview**. Here, `orbit/2` is **0 ahead** and **Dirty**. The
+worker changed `km < limit` to `km <= limit` without committing yet.
+The commit count alone would miss this change.
+
+Review the full change in Git if the preview is truncated. Bring the
+reviewed commits together in your chosen checkout and rerun the tests
+there. A passing test in a worker's checkout only describes that checkout.
+After the worker exits, **Remove** deletes a clean checkout and keeps its
+branch. Use **Preview prune** to see which unused checkouts qualify for
+cleanup before removing them.
+
+### Follow the work
+
+For one-shot tasks choose **Batch** on the group board. Queue up to 12 tasks
+and run one to four at a time. The browser batch uses the project root
+even when interactive workers use separate worktrees. Use independent
+tasks or reduce concurrency to one if they edit the same files. Clear
+**Post to board** to keep result summaries off the shared board.
+
+Check the group's health bar for pending handoffs. Use **Alt+1** through
+**Alt+9** to select a session, **Alt+D** to focus dispatch and **Alt+S**
+to open the group snapshot. **Timeline** combines
+session starts and board events. Workspace search covers projects, groups,
+session metadata and board posts. Open a session's **Log** to filter,
+copy or download recent buffered output.
+
+### Coordination CLI
+
+From a full checkout or a `daemon` bundle, run `python3 -I orbit_ctl.py context`
+to check the daemon ID, role, group, session and available capacity.
+The client connects over loopback. Check that the host is reachable
+and that you have the controller role before sending work.
+
+To set up the [Orbit skill](../skills/orbit/SKILL.md) for Codex and AGY,
+preview the local changes with `python3 -I orbit_ctl.py install-kit --dry-run`.
+Review the destinations and any files it would remove, then install.
+
+```sh
+python3 -I orbit_ctl.py install-kit
+```
+
+By default the kit installs `~/.local/bin/orbit-ctl`, syncs `skills/orbit/`
+to `~/.agents/skills/orbit/` and `~/.codex/skills/orbit/`, and updates
+the Orbit block in `~/.codex/AGENTS.md`. Keep the source directory in
+place and add `~/.local/bin` to your `PATH`. Use `orbit-ctl install-kit --status`
+to check the installation and `orbit-ctl install-kit` to refresh it.
+Install separately on each host that runs a coordinator.
+
+Start a coordination session with `orbit-ctl context`. In these examples,
+replace group `1` and session `7` with the IDs on the selected host.
+Without the launcher, substitute `python3 -I orbit_ctl.py` for `orbit-ctl`.
+
+```sh
+orbit-ctl status --group 1 --runtime
+orbit-ctl health --group 1
+orbit-ctl digest --group 1
+orbit-ctl search "tests" --group 1 --kinds events
+orbit-ctl timeline --group 1
+orbit-ctl log 7 --lines 100
+orbit-ctl snapshot --group 1
+```
+
+To start an isolated worker, run the following on the machine that holds
+the Git repository. The CLI creates the worktree locally. Use the returned
+session ID for `send` and `tail`. Give the worker both IDs and the files
+it owns. Use [`wait` with an event cursor](../skills/orbit/references/cli-reference.md#board-and-progress)
+to distinguish new replies from earlier handoffs.
+
+```sh
+orbit-ctl spawn --harness codex --role worker --group 1 --worktree
+```
+
+Workers should post only when instructed and include both IDs explicitly.
+Shared-server shells can lack a session ID. For example, after verifying
+the change, the assigned worker could post the following.
+
+```sh
+orbit-ctl board --group 1 --session 7 --kind handoff --post "trails.py includes the 10 km boundary. Five tests passed."
+```
+
+The Markdown snapshot lists sessions and recent handoffs and summaries.
+Logs are capped at 256 KiB and 2,000 lines. Older output may have rolled
+out of the buffer. Review logs, diagnostics and snapshots before sharing,
+even when redaction is enabled.
+
+Use `python3 -I orbit_ctl.py doctor` for local diagnostics. Add `--network`
+to check the configured services. To preview removal of clean orphaned
+worktrees, run `python3 -I orbit_ctl.py prune --project 1` with your project
+ID. Review the paths before adding `--apply`.
+
+### Recover sessions and manage projects
+
+On startup, Orbit marks stale sessions as exited and posts a state note to
+each affected active group. Choose **Restart session** or run
+`python3 -I orbit_ctl.py restart 7` to launch a replacement with a new ID.
+Orbit prefers the saved worktree, then the saved working directory, then the
+project root. Check the directory before continuing, especially if you
+removed a worktree.
+
+Open **Manage** to archive a project or group. Use **Show archived** to find
+it again and **Restore** to bring it back. Archiving enables a separate
+delete action with confirmation. Deleting a group removes its board and
+detaches its sessions. Deleting a project removes its sessions, groups and
+board events. Save any handoffs you need first.
+
+## Switch between daemons
+
+Use the standalone `workspace` runtime to work on several hosts in one
+browser. Each `daemon` owns its own projects, sessions and board. Keep
+repositories, processes and official CLI sign-ins on the execution host.
+
+1. On the second host, start a loopback daemon with pairing enabled
+   (`python3 -I orbitd.py --require-auth`). Use the
+   [desktop SSH instructions](remote-dev.md) to forward its port 4780
+   to `127.0.0.1:4781` on the desktop. Verify the SSH destination and
+   compare the full `daemon_id` from `/api/health` at both ends.
+2. In the **local** desktop daemon's Workspace, click the host badge,
+   choose **Remotes** and save a profile named `dev` with URL
+   `http://127.0.0.1:4781`. Profiles live on the selected daemon's host.
+   On a desktop without a daemon, follow the [runtime guide](runtimes.md#use-a-desktop-as-a-multi-daemon-thin-client)
+   to create the desktop profile file directly.
+3. On the desktop, run `python3 -I orbit_workspace.py` and open
+   [standalone Workspace](http://127.0.0.1:4790/). Choose **dev** in
+   the **Host Switcher**. Pair privately when prompted. Check the host
+   badge, role and working directory before typing. Session IDs are
+   local to each daemon.
+
+The router accepts only loopback targets and scopes pairing cookies to
+each host. It has no separate login. **Tunnel required** means the profile
+needs a loopback URL. If you see **Host offline** or **Daemon mismatch**,
+stop sending input. Check the forward and the full daemon ID before
+choosing **Reconnect**. The daemon's own page on port 4780 has no switcher.
+
+Keep `~/.orbit-agy/remotes.json` private (mode `0600`). Observers can
+read profile fields, including notes. Never store credentials there.
+Saving a profile never starts SSH. To generate a command for review,
+save the SSH destination and local port too, then use **Copy**.
+From a fresh desktop terminal outside Orbit, `orbit-ctl --profile dev context`
+uses the desktop profile. It changes the target URL only. Browser pairing
+does not grant CLI access. For a paired host, run `orbit-ctl context`
+in an authorized Orbit session on that host.
+
+### Monitor the fleet
+
+Open **Fleet** or run `orbit-ctl fleet` to compare daemon availability and
+active session counts. Use `orbit-ctl capabilities` for the selected
+daemon's ID, version, role and supported features.
+
+For a separate read-only dashboard, run `python3 -I orbit_hub.py` on a
+monitoring host with its own remote profiles. The [Fleet Hub](fleet-hub.md)
+defaults to `http://127.0.0.1:8080/` and can also show a LAN status feed
+or local snapshots. It has no login and cannot dispatch work. Keep it
+on loopback and use SSH to view it from another machine.
+
+## Portable backup and restore
+
+Use **Backup** as a controller to transfer records between daemons.
+The redacted `schema: 1` JSON covers the entire selected daemon, even
+when a group is open. It can contain account emails, project paths,
+preferences, session metadata and board history. Keep it private and
+outside Git. Conversation headers are optional. The CLI can also include
+host-specific preferences with `--include-host-paths`. Transfer repositories
+separately. Running processes, terminal buffers and CLI credentials stay
+on the original host.
+
+1. Choose **Export JSON** on the source. Make a separate backup of the
+   destination before changing it.
+2. Select the destination host, open **Backup** and choose the source file.
+   Leave **Import mode** at **merge**. Use **Add remap** for any directory
+   prefixes that changed. The longest complete directory match wins.
+3. Choose **Preview import**. Review record counts, warnings and missing
+   project directories. Preview again after changing any settings.
+4. Choose **Apply import** only after confirming the destination and preview.
+   Verify project paths and groups. Newly imported sessions are marked
+   **exited**. Restart only the ones you need.
+
+**Replace clears existing accounts, preferences, projects, groups,
+sessions, board events and conversation headers**, including records
+omitted from the export. Reserve it for a deliberate full restore.
+
+For the CLI equivalent, choose an unused private filename on the client.
+Run the first command against the source, then the second against the
+destination with the file available locally. The CLI writes the file
+with mode `0600`. Substitute your own directory prefixes.
+
+```sh
+orbit-ctl export --out "$HOME/orbit-source.json"
+orbit-ctl import "$HOME/orbit-source.json" --mode merge --remap /home/user/Projects=/srv/projects
+```
+
+The import previews changes by default. Repeat the reviewed import
+command with `--apply` to save the changes. See
+[moving metadata between hosts](remote-dev.md) for a walkthrough.
+
+## Read-only panels and personal LAN access
+
+The daemon can read Forgejo and LAN status while listening on loopback.
+Connecting your own device directly to the daemon is a separate choice.
+
+### Read-only panels
+
+Git worktrees use your local repository and work without Forgejo. The
+optional **Forgejo** panel shows commits, CI checks and open pull requests.
+It stays disabled until you set both the server URL and a comma-separated
+list of repository names. Store a read-only token in
+`~/.orbit-agy/forgejo.token` with mode `0600`, or point
+`ORBIT_FORGEJO_TOKEN_FILE` at another private file. Use a trusted HTTPS
+server or a local tunnel. For example, with a tunnel on port 3000, replace
+the example repository names and start a daemon from the same terminal.
+
+```sh
+export ORBIT_FORGEJO_URL=http://127.0.0.1:3000
+export ORBIT_FORGEJO_REPOS=owner/app,owner/contracts
+python3 -I orbitd.py
+```
+
+Open **Forgejo** or run `python3 -I orbit_ctl.py forgejo --refresh` from
+another host terminal. Check the default branch, head commit, CI checks
+and open pull requests. This public version only reads Forgejo data.
+Continue to use Git for remote changes. The [v1 roadmap](roadmap.md)
+describes planned controls for Git and files.
+
+Forgejo uses normal routing by default. For a private, non-loopback
+Forgejo address, set `ORBIT_MULLVAD_EXCLUDE=1` before launch only if
+you intend to use the installed `mullvad-exclude` helper to bypass the VPN.
+
+The **LAN** panel shows hosts and venues from `/status.json` under
+`ORBIT_LAN_VIEWER_URL` (default `http://127.0.0.1:8080`). Both panels
+accept loopback or private IPv4 addresses. Keep the LAN viewer on
+loopback or use a local tunnel. For a private non-loopback viewer,
+Orbit can use an installed `mullvad-exclude` helper automatically.
+
+### Personal LAN access
+
+Prefer a [loopback SSH forward](remote-dev.md) with pairing enabled.
+For pairing on loopback alone, run `python3 -I orbitd.py --require-auth`.
+For direct access from your own devices on a trusted private LAN,
+use a TLS certificate valid for the host and its private key. Start the
+daemon in a private terminal with no output logging.
+
+```sh
+python3 -I orbitd.py --lan --observer-token --tls-cert cert.pem --tls-key key.pem
+```
+
+Open the host's HTTPS address on your device. In the browser's pairing
+dialog, enter the token shown in the private terminal for the intended role.
+A controller can run commands as the daemon user and change projects.
+An observer can read terminal output, account metadata, project paths,
+diffs and board posts. Use this console only for your own access.
+
+Keep pairing tokens out of commands, environment variables, logs and
+screenshots. The daemon supplies local authorization to the sessions
+it launches when pairing is required. Treat their process environments
+as private. Login and CLI settings remain local to the host.
+
+## Desktop panel
 
 Run `python3 -I orbit.py` from the unpacked project. The normal, minimizable
 panel uses Tk (python3-tk on Debian or Ubuntu), Python 3.9+ and X11 or
 XWayland. For a desktop shortcut, use absolute paths for Python and orbit.py.
 Keep the supplied files together. Opening the panel does not run agy.
+The `accounts` bundle runs independently. To use its **Workspace**
+shortcut, start a separate local daemon first.
 
 Point to a control or use Tab to focus it for a short explanation in the
 bottom bar. To hide these hints, turn off **Settings > Show tips in the
@@ -45,7 +401,8 @@ spends quota to measure it, or queries all idle accounts. Each saved reading
 is the most recent usable report for that account, so a missing bucket may
 disappear on a subsequent report. An empty status update leaves quota intact.
 **Last CLI activity** shows when the CLI last reported activity. Orbit
-highlights recent activity for three minutes unless a warning takes priority. A manually linked report does not change that indicator.
+highlights recent activity for three minutes unless a warning takes priority.
+A manually linked report does not change that indicator.
 
 ### If usage is missing
 
@@ -77,10 +434,13 @@ tier label alone cannot establish a billing date.
   **Cancel** discards only the open form. Plan reminders are highlighted
   within seven days. Session deadlines use a 24-hour warning.
 
+![The Set dates dialog for a fictional account with a renewal date and no session deadline](dates.png)
+
 ## Optional account observations from the CLI
 
-Only enable this in a trusted installation directory. Keep the runtime
-files together in a stable, user-owned location outside shared projects.
+Only enable this in a trusted, user-owned installation directory outside
+shared projects. Use the full checkout for the Linux status line because
+it needs `orbit_gate.sh`. Keep that installation in place while connected.
 
 1. Import your Antigravity accounts. Each email should match just one row.
 2. Choose **Settings > Connect agy**. Review the helper command and path,
@@ -94,19 +454,23 @@ files together in a stable, user-owned location outside shared projects.
    **Copy status line JSON** or `python3 -I orbit.py --status-config` gives
    the snippet to merge yourself. Never overwrite a custom command blindly.
 
-For fewer clicks when you use **Login**, enable **Check usage after login** in Settings. This runs one usage request with
-the same executable after successful sign-in. It cannot detect switches
-made outside Orbit. If the report has no unique match, the panel displays unlinked CLI usage above the table. Verify the signed-in CLI email before selecting its row and choosing **Link to**. **Review usage** shows all limits. Orbit holds
-the reading in memory until opened, another read or switch starts, or the
-panel closes. Orbit never uses the intended switch target as proof.
+Enable **Check usage after login** in Settings to run one usage request
+with the same executable after a successful **Login**. This setting cannot
+detect switches made outside Orbit. If the report has no unique match,
+the panel displays unlinked CLI usage above the table. Verify the signed-in
+CLI email before selecting its row and choosing **Link to**. **Review usage**
+shows all limits. Orbit holds the reading in memory until you open it,
+start another read or switch, or close the panel. Orbit never uses the
+intended switch target as proof.
 
-For optional discovery, enable **Settings > Save new Google accounts reported by the agy status line**. New agy
-emails create local rows. Disable discovery before deleting an entry
-you want to keep out.
+For optional discovery, enable **Settings > Save new Google accounts
+reported by the agy status line**. New agy emails create local rows.
+Disable discovery before deleting an entry you want to keep out.
 
-The CLI pipes a JSON object to a short-lived local command. That object can
-include conversation metadata. Orbit uses the email to match an existing
-entry and records only the observation time, plan tier and up to 32 quota
+The CLI pipes a JSON object to a short-lived local command. If you enable
+[recent conversations](#recent-conversations), Orbit keeps up to eight
+conversation headers per account. For a quota update it uses the email to
+match an existing entry and records the observation time, plan tier and up to 32 quota
 buckets with names, balances and reset times. It never opens transcript paths,
 copies chats, saves raw input or reads authentication storage. The last valid
 quota has its own timestamp. An activity update without quota cannot make
@@ -132,29 +496,17 @@ or directly from a terminal with `python3 -I orbit.py --overlay`.
   and off. Minimize to stop scheduling checks when the window is unmapped.
   An in-flight check can finish. Close or press Esc to return. A timeout
   occurs after 30 seconds.
-- For direct overlay launch without terminal confirmation, pass absolute,
-  verified paths:
+- For direct overlay launch without terminal confirmation, pass absolute
+  paths after verifying both executables.
 
-    /usr/bin/python3 -I /absolute/path/Orbit/orbit.py --overlay --agy /absolute/path/agy
+  ```sh
+  /usr/bin/python3 -I /absolute/path/Orbit/orbit.py --overlay --agy /absolute/path/agy
+  ```
 
 The official client can make network requests using the environment and OS
-routing it inherits. Orbit does not set proxies, modify VPN rules, configure
-exceptions or enforce a network allowlist. Keep your existing controls in place.
+routing it inherits. The optional routing helper for the
+[read-only panels](#read-only-panels) does not apply to the CLI.
 The live quota command buffers output temporarily during each check.
-
-## Storage and verification
-
-Orbit reuses ~/.orbit-agy/accounts.sqlite3. Opening the directory adds nullable
-columns to existing databases, including v0.5. Close older Orbit windows
-first. If the optional status line points to a different folder, update it
-to this release after opening the new panel. The directory is local and unencrypted.
-New databases on Linux use mode 0600 in a directory created with mode 0700.
-Keep the directory private. Never put secrets into labels. No password, key,
-session token, updater, injected code or background service is required.
-
-Run `python3 -B -m unittest` here. GUI tests require a display. All tests use
-fictional data and temporary directories. Real accounts, live CLI authentication,
-enterprise policy enforcement and live Google usage reports are untested.
 
 ## Sign-in in the panel
 
@@ -185,8 +537,8 @@ Terminal mode uses the first available Linux terminal emulator
 
 Turn on **Settings > Remember recent conversation headers from the agy status
 line** (off by default) to keep up to 8 recent headers (`conversation_id`,
-title, workspace folder and timestamp) per account as you use `agy`. Orbit
-never opens transcript files or stores prompts or responses.
+title, workspace folder and timestamp) per account as you use `agy`. The
+status line helper ignores transcript files, prompts and responses.
 
 - Use the **Conversations** dropdown in the main panel to pick a recent thread
   for the selected account and click **Resume** to launch `agy --resume <id>`
@@ -245,12 +597,39 @@ The result replaces these instructions when sign-in ends.
 
 ![Orbit showing a fictional login target at the bottom left](login.png)
 
-Orbit reads explicit signed-in email lines from successful agy login --status
-checks. It warns on a different signed-in email. **Settings > Save new Google accounts after a confirmed CLI login** is optional
-and off by default. Import enterprise identities first.
+Orbit reads explicit signed-in email lines from successful `agy login --status`
+checks. It warns on a different signed-in email. **Settings > Save new
+Google accounts after a confirmed CLI login** is optional and off by
+default. Import enterprise identities first.
 
 When reading usage, Orbit checks CLI status before and after. Matching emails
 can identify a report with no email. Conflicts discard the report. Missing
 identity still requires review. Orbit accepts explicit plan_tier fields in a
 matched usage response or the connected status line. A manually configured
 plan takes display priority. Billing dates still come from your records.
+
+## Storage and verification
+
+By default the daemon and accounts panel on the same host share
+`~/.orbit-agy/accounts.sqlite3`. This directory is local and unencrypted.
+Orbit creates the directory with mode `0700` and the database with
+mode `0600`. Keep secrets out of labels, titles, prompts and board posts.
+
+Before upgrading, save your work, pause status updates and close the panel
+and daemon. Back up `~/.orbit-agy/` privately while nothing is writing to it.
+Disconnect the optional status line before moving the installation, then
+reconnect from the new panel. Keep each machine's `daemon-id` on that
+machine. Use a [portable export](#portable-backup-and-restore) to move
+records between hosts.
+
+For a downloaded release archive, place its matching `SHA256SUMS` file
+beside it. On Linux, run `sha256sum --check --ignore-missing SHA256SUMS`
+from that folder. Confirm the **exact filename** you downloaded reports
+`OK` before extracting it. For individual runtime bundles,
+[verify the SHA-256 manifest](runtimes.md#verify-and-package-a-release).
+
+From a full checkout, run `python3 -B -m unittest discover -s tests -v`.
+GUI tests require a display. See [test requirements](../CONTRIBUTING.md#tests).
+The suite uses fictional data and temporary directories. It does not test
+real accounts, live CLI authentication, enterprise policies or live Google
+usage reports.

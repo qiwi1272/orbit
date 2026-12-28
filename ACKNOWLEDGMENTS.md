@@ -15,3 +15,13 @@ do not imply endorsement.
 The [CodexBar usage test examples](https://github.com/steipete/CodexBar/blob/1a9a8cba8b445d351b10a263bbe7317e8b0cd486/Tests/CodexBarTests/AntigravityCLIUsageReportTests.swift)
 helped confirm the structure of the CLI's usage JSON. Orbit implements its
 own parser and uses independently constructed fictional test reports.
+
+## Optional Web UI terminal bundles
+
+Orbit Workspace (`web/`) optionally loads local static builds of
+[xterm.js](https://xtermjs.org/) (`xterm.js`, `xterm.css`) and `@xterm/addon-fit`
+(`addon-fit.js`) from `web/vendor/` when supplied by the user or packager. Both
+packages are distributed under the
+[MIT License](https://github.com/xtermjs/xterm.js/blob/master/LICENSE). Orbit
+never loads these assets from external CDNs and falls back to its built-in
+plain-text terminal when they are absent.
