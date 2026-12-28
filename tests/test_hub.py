@@ -379,8 +379,13 @@ class ServerTests(TempCase):
             self.assertEqual(self.request("/fleet.json")["daemons"][0]["name"], "dev")
 
     def test_four_module_isolated_cli(self):
-        for name in ("orbit_hub", "orbit_forgejo", "orbit_remotes", "orbit_lan_viewer"):
-            shutil.copy(Path(hub.__file__).with_name(name + ".py"), self.root)
+        hub_root = Path(hub.__file__).resolve().parent
+        shutil.copy(hub_root / "orbit_hub.py", self.root)
+        lib = self.root / "orbit_lib"
+        lib.mkdir()
+        (lib / "__init__.py").write_bytes(b"")
+        for name in ("orbit_forgejo", "orbit_remotes", "orbit_lan_viewer"):
+            shutil.copy(hub_root / "orbit_lib" / f"{name}.py", lib)
         proc = subprocess.run([sys.executable, "-I", "-B", "orbit_hub.py", "--help"],
                               cwd=self.root, text=True, capture_output=True, timeout=10, check=True)
         for option in ("--host", "--port", "--remotes", "--lan-viewer-url", "--snapshot-dir", "--cache-ttl"):

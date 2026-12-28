@@ -1,13 +1,11 @@
-# Orbit Daemon (`orbitd`) Interface Contract — v0.14 Wave 1 (LOCKED)
+# Orbit Daemon (`orbitd`) Interface Contract — 0.15.1
 
-Status: **LOCKED** for Wave 1 parallel implementation (Codex Workers A–D).  
-Baseline: Orbit `v0.13.0` + Phase 0 (`orbit_db.py`, `orbit_harnesses.py`).
-
-Do not change route paths, JSON field names, WebSocket framing, auth headers/cookies, or `SessionBackend` method signatures without a coordinator re-lock.
+This contract defines the HTTP routes, JSON fields, WebSocket framing,
+authentication headers and cookies, and `SessionBackend` methods for Orbit 0.15.1.
 
 ---
 
-## 1. Architectural Invariants & Worker Ownership
+## 1. Architectural Invariants
 
 - **Runtime:** Python 3.9+ stdlib only (`asyncio` HTTP + minimal RFC 6455 WebSocket + `pty`). Zero `pip` packages, zero `npm` build step.
 - **Isolation:** Every Python entry point must run cleanly under `python3 -I` and load sibling modules via trusted local paths only (matching `orbit.py:sibling()`).
@@ -15,22 +13,22 @@ Do not change route paths, JSON field names, WebSocket framing, auth headers/coo
 - **Compliance (`docs/terms.md`):** Unmodified documented CLIs only (`agy`, `codex`, `bash`/`sh`). Never read OS keyrings, copy OAuth tokens, open `agy` transcript files, auto-rotate accounts, or proxy raw model endpoints. LAN hosting is strictly a single-user personal remote console across the owner's devices.
 - **No shell injection:** All process launches use validated `list[str]` argv from `orbit_harnesses.build_command(...)`; never `shell=True`.
 
-### Wave 1 File Ownership Map
+### Components
 
-| Worker | Responsibility | Owned Files |
-| --- | --- | --- |
-| **Worker A** | Pure-Python PTY `SessionBackend` (`PtySessionBackend`) + ring buffer | `orbit_pty.py`, `tests/test_pty.py` |
-| **Worker B** | `orbitd` daemon (`asyncio` HTTP/REST + RFC 6455 WS + LAN auth) | `orbitd.py`, `orbit_ws.py`, `tests/test_orbitd.py` |
-| **Worker C** | Local `orbit-ctl` CLI for coordinator/human multi-exec | `orbit_ctl.py`, `tests/test_ctl.py` |
-| **Worker D** | Static Web UI (projects, chat tabs, group deck, LAN pairing) | `web/index.html`, `web/app.js`, `web/app.css`, `web/vendor/*` |
+| Component | Responsibility |
+| --- | --- |
+| `orbit_lib/orbit_pty.py` | Runs interactive sessions and buffers recent terminal output for replay. |
+| `orbitd.py` | Serves the HTTP API and WebSocket connections and enforces access controls. |
+| `orbit_ctl.py` | Provides the `orbit-ctl` command line for managing sessions and groups. |
+| `web/` | Provides the browser Workspace, terminal panes, shared board and pairing controls. |
 
 ---
 
 ## 2. Database & Harness Layer
 
-Storage lives in `~/.orbit-agy/accounts.sqlite3` (`0700` dir, `0600` file, `PRAGMA secure_delete=ON`, `PRAGMA foreign_keys=ON`) managed exclusively via `orbit_db.py`.
+Storage lives in `~/.orbit-agy/accounts.sqlite3` (`0700` dir, `0600` file, `PRAGMA secure_delete=ON`, `PRAGMA foreign_keys=ON`) managed exclusively via `orbit_lib/orbit_db.py`.
 
-### Enums (`orbit_db.py`)
+### Enums (`orbit_lib/orbit_db.py`)
 - `HARNESSES`: `("agy", "codex", "shell")`
 - `SESSION_ROLES`: `("standalone", "coordinator", "worker")`
 - `SESSION_MODES`: `("pty", "structured")`
@@ -38,7 +36,7 @@ Storage lives in `~/.orbit-agy/accounts.sqlite3` (`0700` dir, `0600` file, `PRAG
 - `GROUP_STATUSES`: `("active", "paused", "completed", "archived")`
 - `EVENT_KINDS`: `("info", "dispatch", "handoff", "summary", "board", "state", "error")`
 
-### Tables Added in Phase 0
+### Workspace Tables
 - `projects(id, name, root_path, default_harness, notes, created_at, archived)` (`archived` returned as JSON `bool`)
 - `chat_groups(id, project_id, name, coordinator_session_id, use_worktrees, status, created_at)` (`use_worktrees` returned as JSON `bool`)
 - `sessions(id, project_id, group_id, role, harness, mode, external_id, account_id, title, cwd, worktree_path, state, created_at, updated_at)`
@@ -69,9 +67,9 @@ When `orbitd` spawns a session, it inherits the host environment and injects:
 
 ---
 
-## 3. `SessionBackend` Python Interface (Worker A)
+## 3. `SessionBackend` Python Interface
 
-Default implementation: `PtySessionBackend` in `orbit_pty.py` (pure Python `pty.openpty()` + non-blocking `asyncio` reader). A future `TmuxSessionBackend` must satisfy this exact contract.
+Default implementation: `PtySessionBackend` in `orbit_lib/orbit_pty.py` (pure Python `pty.openpty()` + non-blocking `asyncio` reader). A future `TmuxSessionBackend` must satisfy this exact contract.
 
 ```python
 from typing import Any, AsyncIterator, Protocol
@@ -185,7 +183,7 @@ class SessionBackend(Protocol):
 
 ---
 
-## 4. LAN Auth & Security Contract (Worker B)
+## 4. LAN Auth & Security Contract
 
 ### Bind Defaults
 - Default bind: `127.0.0.1`, port `4780` (`--host`, `--port`).
@@ -221,9 +219,9 @@ class SessionBackend(Protocol):
 
 ---
 
-## 5. HTTP REST API Contract (Workers B, C, D)
+## 5. HTTP REST API Contract
 
-All JSON bodies use `Content-Type: application/json; charset=utf-8`. Maximum request body size: `1 MiB` (larger → `413` or `400`).
+All JSON bodies use `Content-Type: application/json; charset=utf-8`. The request body limit is `1 MiB` (`9 MiB` for `POST /api/import`). Larger requests receive HTTP `413`.
 
 ### Standard Error Envelope
 ```json
@@ -246,7 +244,8 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. Maximum req
   - Response `200`:
     ```json
     {
-      "version": "0.14.0",
+      "version": "0.15.1",
+      "daemon_id": "0123456789abcdef0123456789abcdef",
       "bind_mode": "loopback",
       "auth_required": false,
       "harnesses": {"agy": "/path/to/agy", "codex": "/path/to/codex", "shell": "/bin/bash"},
@@ -321,7 +320,16 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. Maximum req
 - **`DELETE /api/sessions/<id>`** *(controller)*
   - Kills session if running in backend, then deletes DB row. Response `204`.
 - **`POST /api/sessions/<id>/input`** *(controller)*
-  - Request: `{"text": "hello", "submit": true}` (`submit: true` appends `"\r"` for PTY sessions)
+  - Request: `{"text": "hello", "submit": true}`. Set `submit` to `true` to send Enter (`\r`) after the text.
+    With `submit` omitted or `false`, the daemon writes the text as-is.
+  - Codex PTYs use bracketed paste by default for multiline submissions.
+    The daemon normalizes CRLF to LF and wraps the text in `\x1b[200~` and `\x1b[201~`.
+    Set `"bracketed_paste": false` on the input request to omit the markers.
+  - The daemon sends submitted Codex prompts in UTF-8 chunks of at most 16 KiB, 20 ms apart.
+    It waits 0.5–1.5 seconds before Enter, depending on the prompt size and line count.
+  - A per-PTY write lock covers all chunks, delays and Enter. Concurrent input to that PTY
+    waits for the sequence to finish. If cancellation interrupts an open paste, the daemon
+    makes a best-effort attempt to send the closing `\x1b[201~` without submitting.
   - Response `200`: `{"session_id": 1, "bytes_written": 6}`
 - **`POST /api/sessions/<id>/resize`** *(controller)*
   - Request: `{"cols": 120, "rows": 36}`
@@ -336,7 +344,7 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. Maximum req
 - **`GET /api/groups`** (query: optional `project_id`, `status`)
   - Response `200`: `{"groups": [Group, ...]}`
 - **`POST /api/groups`** *(controller)*
-  - Request: `{"project_id": 1, "name": "Wave 1", "coordinator_session_id": null, "use_worktrees": false, "status": "active"}`
+  - Request: `{"project_id": 1, "name": "Search feature", "coordinator_session_id": null, "use_worktrees": false, "status": "active"}`
   - Response `201`: `{"group": Group}`
 - **`GET /api/groups/<id>`**
   - Response `200`: `{"group": Group, "sessions": [Session, ...], "events": [GroupEvent, ...]}`
@@ -350,7 +358,7 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. Maximum req
     ```json
     {
       "target": "all_workers",
-      "prompt": "Run unit tests and summarize failures.",
+      "prompt": "Run unit tests.\nSummarize failures.",
       "submit": true,
       "kind": "dispatch",
       "sender_session_id": null
@@ -360,25 +368,33 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. Maximum req
     - `"all_workers"`: all sessions in group with `role == "worker"`
     - `"coordinator"`: `group.coordinator_session_id`
     - `[int, ...]`: explicit list of session IDs belonging to this group
-  - Writes `prompt` (+ `"\r"` when `submit` is true) to each target's PTY and records a `group_events` entry.
+  - Records one group event and delivers the prompt to each target. With `submit` enabled
+    (the default), Codex PTYs use the same multiline bracketed paste, chunk delays,
+    per-PTY lock and cancellation cleanup as direct input.
+  - Each successful result reports the exact `bytes_written` for that target, including
+    any paste markers and Enter. For the Codex PTY below, 35 bytes of text plus
+    12 bytes of markers and one carriage return total 48 bytes.
   - Response `200`:
     ```json
     {
       "group_id": 1,
-      "event": GroupEvent,
+      "event": {
+        "id": 12, "group_id": 1, "session_id": null, "kind": "dispatch",
+        "summary": "Run unit tests.\nSummarize failures.", "created_at": 1798502400
+      },
       "results": [
-        {"session_id": 3, "status": "delivered", "bytes_written": 39},
-        {"session_id": 4, "status": "error", "error": "Session is not running."}
+        {"session_id": 3, "status": "delivered", "bytes_written": 48},
+        {"session_id": 4, "status": "error", "error": "Session delivery failed."}
       ]
     }
     ```
 - **`GET /api/groups/<id>/events`** (query: optional `after_id=<int>&limit=<int>`)
   - Response `200`: `{"events": [GroupEvent, ...]}`
 - **`POST /api/groups/<id>/events`** *(controller)*
-  - Request: `{"kind": "board", "summary": "Contracts locked.", "session_id": null}`
+  - Request: `{"kind": "board", "summary": "Search tests passed.", "session_id": null}`
   - Response `201`: `{"event": GroupEvent}`
 
-#### Wave 2 Extensions (Forgejo & Worktrees)
+#### Forgejo & Worktrees
 - **`GET /api/forgejo/status`** *(read-only; controller & observer)*
   - Response `200`: `{"configured": bool, "reachable": bool, "base_url": str, "repos": [str], "version": str|null, "error": str|null}`
 - **`GET /api/forgejo/summary`** *(query: optional `refresh=0|1`; read-only)*
@@ -390,7 +406,7 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. Maximum req
 - **`DELETE /api/projects/<id>/worktrees/<name>`** *(controller; optional `force=0|1`)*
   - Response `204 No Content`
 
-#### Wave 3 Extensions (LAN Viewer, Recovery & Snapshots)
+#### LAN Viewer, Recovery & Snapshots
 - **`GET /api/lan-viewer/summary`** *(query: optional `refresh=0|1`; read-only)*
   - Response `200`: `{"configured": bool, "reachable": bool, "base_url": str, "fetched_at": int, "hosts": [HostSummary], "venues": [VenueSummary], "error": str|null}`
 - **`POST /api/sessions/<id>/restart`** *(controller; optional `{"resume": bool}`)*
@@ -398,22 +414,32 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. Maximum req
 - **`GET /api/groups/<id>/snapshot`** *(query: optional `max_events=50` in `1..200`; read-only)*
   - Response `200`: `{"group": Group, "sessions": [Session], "handoffs": [GroupEvent], "markdown": str}`
 
-#### Wave 4 Extensions (Structured Batches & Group Health)
+#### Structured Batches & Group Health
 - **`GET /api/sessions/<id>/result`** *(read-only; observer-safe)*
   - Response `200`: `{"session_id": int, "state": str, "exit_code": int|null, "summary": str}` (for `mode == "structured"` sessions; `400` for PTY sessions, `404` if missing)
 - **`GET /api/groups/<id>/health`** *(read-only; observer-safe)*
   - Response `200`: `{"group_id": int, "group_name": str, "status": str, "counts": {...}, "last_dispatch_id": int, "handoffs_since_dispatch": int, "pending_workers": [int], "sessions": [...]}`
 - **`POST /api/groups/<id>/batch`** *(controller)*
-  - Request: `{"tasks": [...], "max_concurrency": 1..4, "post_board": bool}`
+  - Request: `{"tasks": [{"harness": "codex", "prompt": "Review the search tests."}], "post_board": true}`
+  - `tasks` must contain `1..64` structured tasks, each with a `harness` (`"codex"` or `"agy"`)
+    and a `prompt`. The optional boolean `post_board` defaults to `true`.
+  - `max_concurrency` accepts an integer in `1..32`. Omit it or pass `null` for automatic sizing.
+    The daemon estimates capacity from available RAM, the live Codex shared-server mode
+    and the active worker count. It falls back to `8` when available RAM is unknown.
+    The automatic limit never exceeds 32 or the task count. Workspace **Auto** omits
+    the field for compatibility with 0.15.0 daemons.
+  - The request waits for all results. The daemon runs the batch without holding its
+    mutation lock, so concurrent board posts and session kills remain responsive.
+    The standalone Workspace proxy uses an extended reply timeout for this route.
   - Response `200`: `{"group_id": int, "results": [{"session_id": int|null, "state": str, "exit_code": int|null, "summary": str}, ...]}`
 
-#### Wave 5 Extensions (Doctor & Worktree Prune)
+#### Doctor & Worktree Prune
 - **`GET /api/doctor`** *(query: optional `network=0|1`; read-only; observer-safe)*
   - Response `200`: `{"ok": bool, "checked_at": int, "summary": {"ok": int, "warn": int, "fail": int, "total": int}, "checks": [{"id": str, "category": str, "status": "ok"|"warn"|"fail", "message": str, "remediation": str|null}]}`
 - **`POST /api/projects/<id>/worktrees/prune`** *(controller; body `{"dry_run": bool}`, default `true`)*
   - Response `200`: `{"project_id": int, "dry_run": bool, "candidates": [str], "removed": [str], "skipped_dirty": [str]}`
 
-#### Wave 6 Extensions (Search, Logs, Timelines & Dispatch)
+#### Search, Logs & Timelines
 - **`GET /api/search`** *(query: required `q`, optional `project_id`, `group_id`, `kinds`, `limit` 1..200; read-only; observer-safe)*
   - Response `200`: `{"query": str, "total": int, "projects": [...], "groups": [...], "sessions": [...], "events": [...]}`
 - **`GET /api/sessions/<id>/log`** *(query: optional `lines` 1..2000 default 300; read-only; observer-safe)*
@@ -421,7 +447,7 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. Maximum req
 - **`GET /api/groups/<id>/timeline`** *(query: optional `limit` 1..500 default 100; read-only; observer-safe)*
   - Response `200`: `{"group": Group, "active_count": int, "event_counts_by_kind": dict, "handoffs_by_session": dict, "entries": [...]}`
 
-#### Wave 7 Extensions (Portable Export/Import & Remote Profiles)
+#### Portable Export/Import & Remote Profiles
 - **`GET /api/export`** *(query: optional `include_events`, `include_sessions`, `include_conversations`, `include_host_paths` as `0|1`; **controller-only**)*
   - Response `200`: portable `schema: 1` JSON bundle
 - **`POST /api/import`** *(**controller-only**; body limit 9 MiB; `{"bundle": dict, "mode": "merge"|"replace", "remaps": [[old, new], ...], "dry_run": bool}`)*
@@ -435,7 +461,7 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. Maximum req
 
 ---
 
-## 6. WebSocket Protocol (`/ws/sessions/<id>`) (Workers B & D)
+## 6. WebSocket Protocol (`/ws/sessions/<id>`)
 
 Standard RFC 6455 WebSocket upgrade over the same HTTP/HTTPS port.
 
@@ -486,9 +512,12 @@ If the connection role is `"observer"`, incoming binary input frames and `resize
 
 ---
 
-## 7. `orbit-ctl` CLI Contract (Worker C)
+## 7. `orbit-ctl` CLI Contract
 
-`orbit_ctl.py` (stdlib only, `-I` safe) maps 1:1 to the REST endpoints above so coordinators and humans can orchestrate mixed `agy`/`codex`/`shell` groups:
+`orbit_ctl.py` supports `python3 -I` and exposes selected REST operations for
+`agy`, `codex` and `shell` groups. To run a structured batch, use **Batch** in
+Workspace or `POST /api/groups/<id>/batch`. There is no standalone
+`orbit-ctl batch` command.
 
 Environment variables (with CLI flags overriding):
 - `ORBIT_DAEMON_URL` (default `http://127.0.0.1:4780`)
@@ -496,7 +525,10 @@ Environment variables (with CLI flags overriding):
 - `ORBIT_SESSION_ID`
 - `ORBIT_TOKEN` (sent as `Authorization: Bearer <token>` when set)
 
-Subcommands:
+### Common subcommands
+
+See the [CLI reference](../skills/orbit/references/cli-reference.md) for the full command list.
+
 - `spawn --harness agy|codex|shell [--role worker|coordinator|standalone] [--mode pty|structured] [--group ID] [--project ID] [--title TEXT] [--cwd PATH] [--prompt TEXT] [--model NAME] [--effort LEVEL]` → `POST /api/sessions`
 - `send (--session ID | --target all_workers|coordinator) --prompt TEXT [--no-submit]` → `POST /api/sessions/<id>/input` or `POST /api/groups/<id>/dispatch`
 - `status [--group ID] [--project ID]` → `GET /api/groups/<id>` or `GET /api/sessions`
@@ -507,7 +539,7 @@ All subcommands support `--json` for machine-readable stdout.
 
 ---
 
-## 8. Static Web UI Contract (Worker D)
+## 8. Static Web UI Contract
 
 - `GET /` → serves `web/index.html`
 - `GET /static/<path>` → serves files from `web/` (strict `Path.resolve()` containment check; reject `..`, symlinks escaping `web/`, and dotfiles)

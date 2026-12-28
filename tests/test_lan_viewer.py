@@ -9,7 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-import orbit_lan_viewer as viewer
+from orbit_lib import orbit_lan_viewer as viewer
 
 
 SCRIPT = str(Path(viewer.__file__).resolve())

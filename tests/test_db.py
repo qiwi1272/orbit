@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 import orbit
-import orbit_db as db_store
+from orbit_lib import orbit_db as db_store
 
 
 class OrbitDbTests(unittest.TestCase):

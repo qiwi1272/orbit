@@ -5,6 +5,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 import importlib.util
+import sys
 from pathlib import Path
 import re
 import sqlite3
@@ -12,17 +13,35 @@ from typing import Any, NamedTuple
 
 
 def sibling(name):
-    path = Path(__file__).resolve().with_name(name + ".py")
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    module = sys.modules.get(name) or sys.modules.get(f"orbit_lib.{name}")
+    if module is not None:
+        sys.modules.setdefault(name, module)
+        return module
+    here = Path(__file__).resolve().parent
+    for path in (here / f"{name}.py", here.parent / f"{name}.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            alias = f"orbit_lib.{name}" if path.parent.name == "orbit_lib" else None
+            if alias:
+                sys.modules.setdefault(alias, module)
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                if alias and sys.modules.get(alias) is module:
+                    sys.modules.pop(alias, None)
+                raise
+            return module
+    raise FileNotFoundError(f"Orbit module not found: {name}")
 
 
 store = sibling("orbit_db")
 harnesses = sibling("orbit_harnesses")
-MAX_CONCURRENCY = 4
-MAX_BATCH_TASKS = 12
+shared = sibling("orbit_shared")
+MAX_CONCURRENCY = 32
+MAX_BATCH_TASKS = 64
 _ACTIVE = ("starting", "running", "waiting")
 _ANSI = re.compile(
     r"\x1b(?:"
@@ -174,19 +193,48 @@ def _prepare_task(task: Mapping[str, Any], root_path: str) -> _Task:
     return _Task(harness, prompt, cwd, title, options)
 
 
+def dynamic_batch_limits(
+    *, mem_available_mb: int | None = None, codex_shared: bool = True, active_workers: int = 0,
+) -> dict[str, Any]:
+    """Estimate batch concurrency from available RAM, using eight if RAM is unknown."""
+    if mem_available_mb is None:
+        mem_available_mb = shared.read_available_memory_mb()
+    capacity = shared.estimate_worker_capacity(
+        mem_available_mb=mem_available_mb, codex_shared=codex_shared, active_workers=active_workers,
+    )
+    headroom = capacity["headroom_workers"]
+    recommended = 8 if mem_available_mb is None else max(1, min(MAX_CONCURRENCY, headroom))
+    return {
+        "recommended_concurrency": recommended,
+        "max_concurrency": MAX_CONCURRENCY,
+        "max_tasks": MAX_BATCH_TASKS,
+        "mem_available_mb": mem_available_mb,
+        "headroom_workers": headroom,
+        "mode": capacity["mode"],
+    }
+
+
 async def run_structured_batch(
     exec_backend, db, group_id: int, tasks: Sequence[Mapping[str, Any]], *,
-    max_concurrency: int = 3, post_board: bool = True, env_factory=None,
+    max_concurrency: int | None = None, post_board: bool = True, env_factory=None,
+    codex_shared: bool = True, active_workers: int = 0, on_worker_delta=None,
 ) -> list[dict[str, Any]]:
     """Validate the whole batch before reserving any sessions, then run in parallel."""
     group = store.get_group(db, group_id)
     if group is None:
         raise LookupError("Group not found.")
-    if (not isinstance(max_concurrency, int) or isinstance(max_concurrency, bool)
-            or not 1 <= max_concurrency <= MAX_CONCURRENCY):
-        raise ValueError(f"max_concurrency must be an integer between 1 and {MAX_CONCURRENCY}.")
     if not isinstance(tasks, Sequence) or not 1 <= len(tasks) <= MAX_BATCH_TASKS:
         raise ValueError(f"Expected between 1 and {MAX_BATCH_TASKS} tasks.")
+    if not isinstance(codex_shared, bool):
+        raise ValueError("codex_shared must be a boolean.")
+    if not isinstance(active_workers, int) or isinstance(active_workers, bool) or active_workers < 0:
+        raise ValueError("active_workers must be a non-negative integer.")
+    if max_concurrency is None:
+        limits = dynamic_batch_limits(codex_shared=codex_shared, active_workers=active_workers)
+        max_concurrency = min(len(tasks), limits["recommended_concurrency"])
+    elif (not isinstance(max_concurrency, int) or isinstance(max_concurrency, bool)
+          or not 1 <= max_concurrency <= MAX_CONCURRENCY):
+        raise ValueError(f"max_concurrency must be an integer between 1 and {MAX_CONCURRENCY}.")
     if not isinstance(post_board, bool):
         raise ValueError("post_board must be a boolean.")
     project_id = group["project_id"]
@@ -210,6 +258,8 @@ async def run_structured_batch(
         async with slots:
             sid = None
             try:
+                if on_worker_delta is not None:
+                    on_worker_delta(1)
                 session = store.create_session(
                     db, project_id, group_id=group_id, role="worker", harness=task.harness,
                     mode="structured", title=task.title, cwd=task.cwd,
@@ -232,6 +282,9 @@ async def run_structured_batch(
                     finish(sid, done, summary)
                 if cancelled:
                     raise
+            finally:
+                if on_worker_delta is not None:
+                    on_worker_delta(-1)
             return {"session_id": sid, "state": "done" if done else "error",
                     "exit_code": code, "summary": summary}
 

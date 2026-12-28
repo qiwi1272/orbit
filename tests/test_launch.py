@@ -7,8 +7,8 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-import orbit_chrome as chrome
-import orbit_launch as launcher
+from orbit_lib import orbit_chrome as chrome
+from orbit_lib import orbit_launch as launcher
 
 
 class Launch(unittest.TestCase):
@@ -20,7 +20,7 @@ class Launch(unittest.TestCase):
                            "open(sys.argv[1],'w').write(str(os.getppid())+' '+str(os.getsid(0)))\n")
             app.chmod(0o700)
             parent=subprocess.Popen([sys.executable,"-B","-c",
-                    "import sys,orbit_launch; orbit_launch.launch(sys.argv[1:])",str(app),str(report)])
+                    "import sys; from orbit_lib import orbit_launch; orbit_launch.launch(sys.argv[1:])",str(app),str(report)])
             self.assertEqual(parent.wait(timeout=5),0)
             deadline=time.monotonic()+4
             while time.monotonic()<deadline and not (report.exists() and report.stat().st_size):

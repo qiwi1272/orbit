@@ -32,9 +32,9 @@ Read the [CLI reference](references/cli-reference.md) for flags and limits.
 1. Run `orbit-ctl shared --json` on the target host. Check server state,
    warnings, `capacity.mode`, and `capacity.headroom_workers`, and recheck
    between small batches. For Codex, **never pass `--effort`** unless
-   intentionally leaving the shared `app-server` (roughly 128 MB per shared
-   worker versus 360 MB embedded). Use `~/.codex/config.toml` defaults or
-   `--codex-profile NAME` for Codex PTYs.
+   intentionally leaving the shared `app-server`. The capacity estimate uses
+   ~150 MiB per shared worker and ~380 MiB per embedded worker.
+   Use `~/.codex/config.toml` defaults or `--codex-profile NAME` for Codex PTYs.
 2. Agree on the base commit, branch, disjoint file ownership, and checks for
    each writer before spawning. Use `--worktree` on the repository host for
    parallel writers. The CLI creates an `orbit/spawn-*` checkout from project

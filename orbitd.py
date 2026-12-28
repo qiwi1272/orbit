@@ -6,6 +6,7 @@ import asyncio
 from contextlib import ExitStack, suppress
 from http import HTTPStatus
 import importlib.util
+import inspect
 import json
 import mimetypes
 import os
@@ -23,11 +24,28 @@ from urllib.parse import parse_qsl, unquote
 
 
 def sibling(name):
-    path = Path(__file__).resolve().with_name(name + ".py")
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    module = sys.modules.get(name) or sys.modules.get(f"orbit_lib.{name}")
+    if module is not None:
+        sys.modules.setdefault(name, module)
+        return module
+    here = Path(__file__).resolve().parent
+    for path in (here / f"{name}.py", here / "orbit_lib" / f"{name}.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            alias = f"orbit_lib.{name}" if path.parent.name == "orbit_lib" else None
+            if alias:
+                sys.modules.setdefault(alias, module)
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                if alias and sys.modules.get(alias) is module:
+                    sys.modules.pop(alias, None)
+                raise
+            return module
+    raise FileNotFoundError(f"Orbit module not found: {name}")
 
 
 store = sibling("orbit_db")
@@ -304,6 +322,14 @@ class OrbitDaemon:
         self._clients = set()
         self._websockets = {}
         self._watchers = {}
+        self._active_batch_workers = 0
+
+    def _active_worker_count(self) -> int:
+        return len(self._watchers) + self._active_batch_workers
+
+    def _atomic_pty_writer(self, backend):
+        write_all = getattr(backend, "write_all", None)
+        return write_all if inspect.iscoroutinefunction(write_all) else None
 
     async def start(self):
         if self.server is not None:
@@ -438,7 +464,7 @@ class OrbitDaemon:
         if method == "GET" and not path.startswith(("/api/", "/ws/")):
             return await asyncio.to_thread(static_file, self.web_root, path)
         if method == "GET" and path == "/api/health":
-            return Response(200, {"version": "0.15.0", "daemon_id": self.daemon_id,
+            return Response(200, {"version": "0.15.1", "daemon_id": self.daemon_id,
                                   "bind_mode": "lan" if self.lan else "loopback",
                                   "auth_required": self.auth.required, "harnesses": self.harnesses,
                                   "active_sessions": len(self._watchers),
@@ -610,12 +636,12 @@ class OrbitDaemon:
             try:
                 shared_svc = self._shared_service()
                 shared_summary = await asyncio.to_thread(
-                    shared_svc.shared_server_summary, active_workers=len(self._watchers)
+                    shared_svc.shared_server_summary, active_workers=self._active_worker_count()
                 )
             except (auth.HTTPError, OSError, ValueError, RuntimeError):
                 shared_summary = None
             return Response(200, self._hub_service().build_capabilities(
-                daemon_id=self.daemon_id, version="0.15.0",
+                daemon_id=self.daemon_id, version="0.15.1",
                 bind_mode="lan" if self.lan else "loopback",
                 auth_required=self.auth.required, role=identity.role,
                 harnesses=self.harnesses, active_sessions=len(self._watchers),
@@ -626,7 +652,7 @@ class OrbitDaemon:
             if shared_match[1] is None and method == "GET":
                 fields(query, "")
                 return Response(200, await asyncio.to_thread(
-                    shared_svc.shared_server_summary, active_workers=len(self._watchers)
+                    shared_svc.shared_server_summary, active_workers=self._active_worker_count()
                 ))
             if shared_match[1] == "start" and method == "POST":
                 async with self._mutation_lock:
@@ -640,7 +666,7 @@ class OrbitDaemon:
                                if harness == "codex" else shared_svc.start_agy_server)
                     res = await asyncio.to_thread(starter)
                     summary = await asyncio.to_thread(
-                        shared_svc.shared_server_summary, active_workers=len(self._watchers)
+                        shared_svc.shared_server_summary, active_workers=self._active_worker_count()
                     )
                     return Response(200, {"harness": harness, "result": res, "summary": summary})
             raise LookupError("Unknown shared-servers route.")
@@ -650,7 +676,7 @@ class OrbitDaemon:
                 raise ValueError("refresh must be 0 or 1.")
             local_health = {
                 "daemon_id": self.daemon_id,
-                "version": "0.15.0",
+                "version": "0.15.1",
                 "bind_mode": "lan" if self.lan else "loopback",
                 "auth_required": self.auth.required,
                 "harnesses": self.harnesses,
@@ -689,6 +715,8 @@ class OrbitDaemon:
         handler = {"projects": self._projects, "sessions": self._sessions, "groups": self._groups}[kind]
         if not mutation:
             return await handler(method, item_id, action, query, {})
+        if kind == "groups" and item_id is not None and action == "batch" and method == "POST":
+            return await self._group_batch(identity, peer, headers, item_id, request.json())
         # Prevent a simultaneous spawn racing with project deletion, or a
         # membership edit halfway through a multi-session dispatch.
         async with self._mutation_lock:
@@ -832,7 +860,9 @@ class OrbitDaemon:
             spawned = True
             if initial is not None:
                 await self._dispatch_service().send_pty_input(
-                    self._write, sid, initial, harness=harness, mode="pty", submit=True
+                    self._write, sid, initial, harness=harness, mode="pty", submit=True,
+                    bracketed_paste=(harness == "codex"),
+                    atomic_writer=self._atomic_pty_writer(backend),
                 )
             if coordinator_group is None:
                 session = store.update_session(self.db, sid, state="running")
@@ -1000,11 +1030,19 @@ class OrbitDaemon:
             raise LookupError("Session operation unavailable.")
         if action == "input":
             fields(data, "text submit bracketed_paste", "text")
+            submit = data.get("submit", False)
+            if "bracketed_paste" in data:
+                bracketed = data["bracketed_paste"]
+            elif submit is True and session["harness"] == "codex":
+                bracketed = "\n" in data["text"].replace("\r\n", "\n")
+            else:
+                bracketed = False
             written = await self._dispatch_service().send_pty_input(
                 self._write, sid, data["text"],
                 harness=session["harness"], mode=session["mode"],
-                submit=data.get("submit", False),
-                bracketed_paste=data.get("bracketed_paste", False),
+                submit=submit,
+                bracketed_paste=bracketed,
+                atomic_writer=self._atomic_pty_writer(backend) if session["mode"] == "pty" else None,
             )
             return Response(200, {"session_id": sid, "bytes_written": written})
         if action == "resize":
@@ -1097,23 +1135,6 @@ class OrbitDaemon:
             return Response(200, self._batch_service().summarize_group_health(
                 group, sessions, runtimes, events
             ))
-        if action == "batch" and method == "POST":
-            params = fields(data, "tasks max_concurrency post_board", "tasks")
-            max_concurrency = params.get("max_concurrency", 3)
-            post_board = params.get("post_board", True)
-            backend = self.backends["structured"]
-            if backend is None:
-                try:
-                    backend = sibling("orbit_exec").ExecSessionBackend()
-                except FileNotFoundError:
-                    raise auth.HTTPError(409, "conflict", "Structured session backend unavailable.") from None
-                self.backends["structured"] = backend
-            results = await self._batch_service().run_structured_batch(
-                backend, self.db, gid, params["tasks"],
-                max_concurrency=max_concurrency, post_board=post_board,
-                env_factory=self._environment,
-            )
-            return Response(200, {"group_id": gid, "results": results})
         if action == "timeline" and method == "GET":
             limit_raw = fields(query, "limit").get("limit", "100")
             if not re.fullmatch(r"[0-9]{1,3}", limit_raw) or not 1 <= int(limit_raw) <= 500:
@@ -1298,6 +1319,53 @@ class OrbitDaemon:
                 raise auth.HTTPError(409, "conflict", "Group service unavailable.") from None
         return self.groups
 
+    async def _group_batch(self, identity, peer, headers, gid, data):
+        params = fields(data, "tasks max_concurrency post_board", "tasks")
+        max_concurrency = params.get("max_concurrency")
+        post_board = params.get("post_board", True)
+        if not isinstance(post_board, bool):
+            raise ValueError("post_board must be a boolean.")
+        batch_svc = self._batch_service()
+        if max_concurrency is not None and (
+            not isinstance(max_concurrency, int) or isinstance(max_concurrency, bool)
+            or not 1 <= max_concurrency <= batch_svc.MAX_CONCURRENCY
+        ):
+            raise ValueError(f"max_concurrency must be an integer between 1 and {batch_svc.MAX_CONCURRENCY}.")
+        async with self._mutation_lock:
+            if identity.token:
+                self.auth.authenticate(peer, headers)
+            if store.get_group(self.db, gid) is None:
+                raise LookupError("Group not found.")
+            backend = self.backends["structured"]
+            if backend is None:
+                try:
+                    backend = sibling("orbit_exec").ExecSessionBackend()
+                except FileNotFoundError:
+                    raise auth.HTTPError(409, "conflict", "Structured session backend unavailable.") from None
+                self.backends["structured"] = backend
+            active_workers = self._active_worker_count()
+        codex_shared = True
+        if max_concurrency is None:
+            try:
+                shared_summary = await asyncio.to_thread(
+                    self._shared_service().shared_server_summary, active_workers=active_workers
+                )
+                codex_shared = bool(shared_summary.get("codex", {}).get("running", False))
+            except (auth.HTTPError, OSError, ValueError, RuntimeError):
+                codex_shared = True
+
+        def on_worker_delta(delta: int) -> None:
+            self._active_batch_workers = max(0, self._active_batch_workers + delta)
+
+        results = await batch_svc.run_structured_batch(
+            backend, self.db, gid, params["tasks"],
+            max_concurrency=max_concurrency, post_board=post_board,
+            env_factory=self._environment,
+            codex_shared=codex_shared, active_workers=active_workers,
+            on_worker_delta=on_worker_delta,
+        )
+        return Response(200, {"group_id": gid, "results": results})
+
     async def _dispatch(self, group, data):
         fields(data, "target prompt submit kind sender_session_id", "target prompt")
         harnesses.validate_prompt(data["prompt"])
@@ -1305,15 +1373,18 @@ class OrbitDaemon:
         members = {s["id"]: s for s in store.list_sessions(self.db, group_id=group["id"])}
         dispatch_svc = self._dispatch_service()
 
-        async def deliver(sid: int, payload: bytes):
+        async def deliver(sid: int, payload: bytes) -> int:
             member = members.get(sid)
             if member and member["mode"] == "pty" and member["harness"] in ("codex", "agy") and submit:
                 raw_text = payload[:-1].decode("utf-8") if payload.endswith(b"\r") else payload.decode("utf-8")
-                await dispatch_svc.send_pty_input(
-                    self._write, sid, raw_text, harness=member["harness"], mode="pty", submit=True
+                backend = self.backends.get(member["mode"])
+                return await dispatch_svc.send_pty_input(
+                    self._write, sid, raw_text, harness=member["harness"], mode="pty", submit=True,
+                    bracketed_paste=(member["harness"] == "codex"),
+                    atomic_writer=self._atomic_pty_writer(backend),
                 )
-            else:
-                await self._write(sid, payload)
+            await self._write(sid, payload)
+            return len(payload)
 
         result = await self._group_service().dispatch(self.db, group["id"], runner=deliver, **data)
         return Response(200, result)

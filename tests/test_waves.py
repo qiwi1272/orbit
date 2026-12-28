@@ -9,41 +9,41 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import orbit_waves as waves
+from orbit_lib import orbit_waves as waves
 
 
 class OwnershipTests(unittest.TestCase):
     def setUp(self):
-        self.row = {"worker": " A ", "title": " Alpha ", "branch": "orbit/w5-a",
+        self.row = {"worker": " A ", "title": " Alpha ", "branch": "feature/alpha",
                     "owned_files": ["./src//a.py", "src/./a.py"]}
 
     def test_locked_contracts(self):
         with_session = """
         | Worker | Title | Session | Branch | Owned Files |
         | --- | --- | --- | --- | --- |
-        | **Worker A** | `W4-A Backend` | `#14` | `orbit/w4-a` | `orbit_batch.py`, `tests/test_batch.py` |
-        | **Worker B** | `W4-B E2E & Docs` | `#15` | `orbit/w4-b` | `tests/test_integration_waves.py`, `docs/guide.md`, `CHANGELOG.md`, `AGENTS.md` |
-        | **Worker C** | `W4-C UI` | `#16` | `orbit/w4-c` | `web/deck_ux.js`, `web/deck_ux.css` |
+        | **Parser team** | `CSV parser` | `#14` | `feature/parser` | `parser.py`, `tests/test_parser.py` |
+        | **QA team** | `Import tests & docs` | `#15` | `feature/import-tests` | `tests/test_import.py`, `docs/guide.md`, `CHANGELOG.md`, `README.md` |
+        | **UI team** | `Import form` | `#16` | `feature/form` | `web/form.js`, `web/form.css` |
         """
         without_session = """
         | Worker | Title | Branch | Owned Files |
         | --- | --- | --- | --- |
-        | **Worker A** | `W5-A Doctor` | `orbit/w5-a` | `orbit_doctor.py`, `tests/test_doctor.py` |
-        | **Worker B** | `W5-B Waves` | `orbit/w5-b` | `orbit_waves.py`, `tests/test_waves.py` |
-        | **Worker C** | `W5-C UI` | `orbit/w5-c` | `web/workspace_ops.js`, `web/workspace_ops.css` |
+        | **Storage team** | `Cache` | `feature/cache` | `cache.py`, `tests/test_cache.py` |
+        | **API team** | `Search` | `feature/search` | `search.py`, `tests/test_search.py` |
+        | **UI team** | `Results list` | `feature/results` | `web/results.js`, `web/results.css` |
         """
-        four = waves.parse_contract_ownership(with_session)
-        self.assertEqual([row["session_id"] for row in four], [14, 15, 16])
-        self.assertEqual(four[1], {
-            "worker": "Worker B", "title": "W4-B E2E & Docs", "session_id": 15,
-            "branch": "orbit/w4-b",
-            "owned_files": ["tests/test_integration_waves.py", "docs/guide.md",
-                            "CHANGELOG.md", "AGENTS.md"],
+        assigned = waves.parse_contract_ownership(with_session)
+        self.assertEqual([row["session_id"] for row in assigned], [14, 15, 16])
+        self.assertEqual(assigned[1], {
+            "worker": "QA team", "title": "Import tests & docs", "session_id": 15,
+            "branch": "feature/import-tests",
+            "owned_files": ["tests/test_import.py", "docs/guide.md",
+                            "CHANGELOG.md", "README.md"],
         })
-        five = waves.parse_contract_ownership(without_session)
-        self.assertEqual([row["session_id"] for row in five], [None] * 3)
-        self.assertEqual(five[1]["owned_files"], ["orbit_waves.py", "tests/test_waves.py"])
-        for rows in (four, five):
+        unassigned = waves.parse_contract_ownership(without_session)
+        self.assertEqual([row["session_id"] for row in unassigned], [None] * 3)
+        self.assertEqual(unassigned[1]["owned_files"], ["search.py", "tests/test_search.py"])
+        for rows in (assigned, unassigned):
             self.assertEqual(waves.validate_assignments(rows), rows)
 
     def test_optional_session_and_unrelated_tables(self):
@@ -79,7 +79,7 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(original["owned_files"], ["./src//a.py", "src/./a.py"])
 
     def test_overlap_and_duplicate_branch(self):
-        second = dict(self.row, worker="B", branch="orbit/w5-b", owned_files=["src/a.py"])
+        second = dict(self.row, worker="B", branch="feature/beta", owned_files=["src/a.py"])
         with self.assertRaisesRegex(ValueError, "overlap"):
             waves.validate_assignments([self.row, second])
         with self.assertRaisesRegex(ValueError, "Duplicate"):

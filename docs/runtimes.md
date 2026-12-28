@@ -9,7 +9,7 @@ with Python 3.9+ in isolated mode. There is no pip install or frontend build.
 | --- | --- | --- |
 | `daemon` | `python3 -I orbitd.py` | Owns sessions, PTYs, structured execution, worktrees, pairing and SQLite. Includes `orbit_ctl.py`, the HTTP/WebSocket server, `web/` and `skills/orbit/`. No Tk or desktop login helpers. |
 | `workspace` | `python3 -I orbit_workspace.py` | Serves `web/` and routes HTTP and terminal WebSockets to loopback daemons. Bundles `skills/orbit/` for local reference. No coordination CLI, Tk, SQLite, PTY, execution or daemon authentication backend. |
-| `hub` | `python3 -I orbit_hub.py` | Serves a built-in read-only dashboard. Just `orbit_hub.py`, `orbit_remotes.py`, `orbit_forgejo.py` and `orbit_lan_viewer.py`. No `web/`, session control, database, pairing, Tk or WebSockets. |
+| `hub` | `python3 -I orbit_hub.py` | Serves a built-in read-only dashboard. Just `orbit_hub.py` and `orbit_lib/` (`__init__.py`, `orbit_remotes.py`, `orbit_forgejo.py`, `orbit_lan_viewer.py`). No `web/`, session control, database, pairing, Tk or WebSockets. |
 | `accounts` | `python3 -I orbit.py` | Tk account directory, SQLite, login, launch, status, title and notification helpers. No `web/`, PTY backend, WebSocket server, hub or workspace router. |
 
 ## Verify and package a release
@@ -73,18 +73,18 @@ PY
 
 Exporting a bundle leaves user settings untouched. On each host where AGY
 or Codex will coordinate work, use a complete checkout or an integrated
-`daemon` bundle containing `orbit_ctl.py`, `orbit_agent_kit.py` and
+`daemon` bundle containing `orbit_ctl.py`, `orbit_lib/orbit_agent_kit.py` and
 `skills/orbit/`. The `workspace` bundle lacks the CLI and installer.
 Keep the installation directory in place because the launcher points to
 its `orbit_ctl.py`. Add `~/.local/bin` to the user's `PATH`.
 
-Preview the local changes with `python3 -I orbit_agent_kit.py install --dry-run`.
+Preview the local changes with `python3 -I orbit_lib/orbit_agent_kit.py install --dry-run`.
 Review any stale files marked for removal in the two managed skill directories.
 Then run these commands from the installation directory on each host.
 
 ```sh
 python3 -I orbit_ctl.py install-kit
-python3 -I orbit_agent_kit.py status
+python3 -I orbit_lib/orbit_agent_kit.py status
 orbit-ctl context
 ```
 
@@ -230,7 +230,7 @@ directory on the hub host. Check that Python is at least 3.9.
 
 ```sh
 ssh hub@192.168.1.21 'python3 --version && install -d -m 700 ~/orbit-hub'
-scp -p "$release/hub/"*.py "$release/hub/runtime-manifest.json" hub@192.168.1.21:orbit-hub/
+scp -rp "$release/hub/." hub@192.168.1.21:orbit-hub/
 ```
 
 On the hub host, forward dev's daemon to `14780` and its optional LAN status viewer

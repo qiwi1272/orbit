@@ -1,4 +1,4 @@
-# Orbit 0.15.0
+# Orbit 0.15.1
 
 Run local terminals, Codex and Antigravity CLI sessions side by side in
 your browser. Give workers separate Git checkouts, review their changes
@@ -24,7 +24,7 @@ python3 -I orbitd.py
 2. Give the project a name. Enter the absolute path of an existing folder
    under **Root directory**. Choose **shell** as the default, then **Create project**.
 3. Choose **+ shell** and run `pwd`. The result should be the folder you entered.
-4. Open another shell and select **2×2 Grid** to see both. Press **Ctrl+K**
+4. Open another shell and select **Grid** to see both side by side. Press **Ctrl+K**
    to switch chats.
 
 **Local access matters.** The default listener accepts connections on
@@ -77,7 +77,7 @@ to bypass Mullvad on a private network.
 
 ## Choose where to run Orbit
 
-The quick start uses just the daemon. Orbit 0.15.0 provides four
+The quick start uses just the daemon. Orbit 0.15.1 provides four
 [independent runtime bundles](docs/runtimes.md).
 
 | Runtime | Start with | What it does |
@@ -122,9 +122,13 @@ The guide covers [automatic snapshots](docs/guide.md#optional-account-observatio
 ## Upgrading
 
 Back up [your local data](docs/guide.md#storage-and-verification) privately
-while Orbit is closed. Keep each bundle together, including `web/` and
-`skills/` for the daemon and standalone Workspace. See the
-[0.15.0 release notes](CHANGELOG.md) before upgrading.
+while Orbit is closed. If you're upgrading from 0.15.0 or earlier, extract
+0.15.1 into a **fresh directory**. Old `orbit_*.py` files left at the
+top level can shadow the new modules in `orbit_lib/`.
+
+Keep each bundle together, including `web/` and `skills/` for the daemon
+and standalone Workspace. See the
+[0.15.1 release notes](CHANGELOG.md) before upgrading.
 
 ## Toward v1
 

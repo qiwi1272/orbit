@@ -27,12 +27,16 @@ RUNTIME_SPECS = {
         "include_web": True,
         "include_skills": True,
         "python_files": (
-            "orbitd.py", "orbit_db.py", "orbit_auth.py", "orbit_ws.py", "orbit_pty.py",
-            "orbit_exec.py", "orbit_harnesses.py", "orbit_groups.py", "orbit_dispatch.py",
-            "orbit_worktrees.py", "orbit_batch.py", "orbit_recovery.py", "orbit_search.py",
-            "orbit_portable.py", "orbit_remotes.py", "orbit_shared.py", "orbit_hub.py",
-            "orbit_forgejo.py", "orbit_lan_viewer.py", "orbit_waves.py", "orbit_doctor.py",
-            "orbit_ctl.py", "orbit_agent_kit.py",
+            "orbitd.py", "orbit_hub.py", "orbit_ctl.py", "orbit_lib/__init__.py",
+            "orbit_lib/orbit_db.py", "orbit_lib/orbit_auth.py", "orbit_lib/orbit_ws.py",
+            "orbit_lib/orbit_pty.py", "orbit_lib/orbit_exec.py", "orbit_lib/orbit_harnesses.py",
+            "orbit_lib/orbit_groups.py", "orbit_lib/orbit_dispatch.py",
+            "orbit_lib/orbit_worktrees.py", "orbit_lib/orbit_batch.py",
+            "orbit_lib/orbit_recovery.py", "orbit_lib/orbit_search.py",
+            "orbit_lib/orbit_portable.py", "orbit_lib/orbit_remotes.py",
+            "orbit_lib/orbit_shared.py", "orbit_lib/orbit_forgejo.py",
+            "orbit_lib/orbit_lan_viewer.py", "orbit_lib/orbit_waves.py",
+            "orbit_lib/orbit_doctor.py", "orbit_lib/orbit_agent_kit.py",
         ),
         "forbidden_imports": (
             "tkinter", "orbit_chrome", "orbit_launch", "orbit_notify", "orbit_title",
@@ -45,8 +49,9 @@ RUNTIME_SPECS = {
         "include_web": True,
         "include_skills": True,
         "python_files": (
-            "orbit_workspace.py", "orbit_remotes.py", "orbit_forgejo.py", "orbit_hub.py",
-            "orbit_lan_viewer.py", "orbit_ws.py",
+            "orbit_workspace.py", "orbit_hub.py", "orbit_lib/__init__.py",
+            "orbit_lib/orbit_remotes.py", "orbit_lib/orbit_forgejo.py",
+            "orbit_lib/orbit_lan_viewer.py", "orbit_lib/orbit_ws.py",
         ),
         "forbidden_imports": (
             "tkinter", "sqlite3", "pty", "orbit_db", "orbit_pty", "orbit_exec", "orbit_auth",
@@ -58,7 +63,10 @@ RUNTIME_SPECS = {
         "entrypoint": "orbit_hub.py",
         "include_web": False,
         "include_skills": False,
-        "python_files": ("orbit_hub.py", "orbit_forgejo.py", "orbit_lan_viewer.py", "orbit_remotes.py"),
+        "python_files": (
+            "orbit_hub.py", "orbit_lib/__init__.py", "orbit_lib/orbit_forgejo.py",
+            "orbit_lib/orbit_lan_viewer.py", "orbit_lib/orbit_remotes.py",
+        ),
         "forbidden_imports": (
             "tkinter", "sqlite3", "pty", "orbit_db", "orbit_pty", "orbit_exec", "orbit_auth",
             "orbit_ws", "orbit_chrome", "orbit_launch",
@@ -70,8 +78,9 @@ RUNTIME_SPECS = {
         "include_web": False,
         "include_skills": False,
         "python_files": (
-            "orbit.py", "orbit_db.py", "orbit_checkin.py", "orbit_chrome.py", "orbit_launch.py",
-            "orbit_status.py", "orbit_title.py", "orbit_notify.py",
+            "orbit.py", "orbit_status.py", "orbit_title.py", "orbit_notify.py",
+            "orbit_lib/__init__.py", "orbit_lib/orbit_db.py", "orbit_lib/orbit_checkin.py",
+            "orbit_lib/orbit_chrome.py", "orbit_lib/orbit_launch.py",
         ),
         "forbidden_imports": ("orbit_pty", "orbit_exec", "orbit_ws", "orbit_hub", "orbit_workspace"),
     },
@@ -134,14 +143,19 @@ def _read_file(directory: int, name: str) -> bytes:
 
 
 def _imports(tree: ast.AST) -> Iterator[tuple[int, str]]:
-    """Identify top-level module names, including Orbit's isolated sibling loader."""
+    """Identify top-level and leaf module names, including Orbit's isolated sibling loader."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                yield node.lineno, alias.name.split(".")[0]
+                for part in alias.name.split("."):
+                    yield node.lineno, part
         elif isinstance(node, ast.ImportFrom):
             if node.module:
-                yield node.lineno, node.module.split(".")[0]
+                for part in node.module.split("."):
+                    yield node.lineno, part
+                for alias in node.names:
+                    if alias.name != "*":
+                        yield node.lineno, alias.name
             else:  # from . import orbit_db
                 for alias in node.names:
                     yield node.lineno, alias.name
@@ -153,7 +167,8 @@ def _imports(tree: ast.AST) -> Iterator[tuple[int, str]]:
             arg = node.args[0] if node.args else next(
                 (kw.value for kw in node.keywords if kw.arg == "name"), None)
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                yield node.lineno, arg.value.split(".")[0]
+                for part in arg.value.split("."):
+                    yield node.lineno, part
 
 
 def verify_runtime_boundaries(
@@ -167,9 +182,11 @@ def verify_runtime_boundaries(
         spec = _spec(name)
         for filename in spec["python_files"]:
             location = {"runtime": name, "file": filename}
+            rel = Path(filename)
             try:
                 with _directory(base) as directory:
-                    source = _read_file(directory, filename)
+                    with _directory(rel.parent, parent=directory) as folder:
+                        source = _read_file(folder, rel.name)
                 # Warnings may quote a line of the inspected source or a same-named local file.
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", SyntaxWarning)
@@ -182,7 +199,7 @@ def verify_runtime_boundaries(
                 violations.append(dict(location, line=getattr(exc, "lineno", None),
                                        reason="Invalid Python source"))
                 continue
-            for line, module in sorted(_imports(tree)):
+            for line, module in sorted(set(_imports(tree))):
                 if module in spec["forbidden_imports"]:
                     violations.append({**location, "line": line, "import": module})
     return {"ok": not missing and not violations, "checked_runtimes": checked,
@@ -235,14 +252,15 @@ def export_runtime_bundle(
     target = Path(dest)
     # Keep previous bundles out of both trees scanned by subsequent exports.
     relative = Path(os.path.relpath(target, start=base))
-    for tree in ("web", "skills"):
+    for tree in ("web", "skills", "orbit_lib"):
         if relative.is_relative_to(tree):
             raise ValueError(f"Choose a destination outside the source {tree} directory.")
     files = [Path(name) for name in spec["python_files"]]
     hashes = {}
     with _directory(base) as source:
         for path in files:
-            _require_regular(source, path.name)
+            with _directory(path.parent, parent=source) as folder:
+                _require_regular(folder, path.name)
         if spec["include_web"]:
             files.extend(_tree_files(source, Path("web")))
         if spec.get("include_skills"):

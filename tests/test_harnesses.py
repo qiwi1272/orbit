@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import orbit_harnesses as harnesses
+from orbit_lib import orbit_harnesses as harnesses
 
 
 class HarnessBuilderTests(unittest.TestCase):
@@ -268,7 +268,7 @@ class HarnessBuilderTests(unittest.TestCase):
         code = (
             "import importlib.util, pathlib; "
             f"root = pathlib.Path({str(repo)!r}); "
-            "[(s := importlib.util.spec_from_file_location(n, root / f'{n}.py'), "
+            "[(s := importlib.util.spec_from_file_location(n, root / 'orbit_lib' / f'{n}.py'), "
             "m := importlib.util.module_from_spec(s), s.loader.exec_module(m)) "
             "for n in ('orbit_db', 'orbit_harnesses')]"
         )

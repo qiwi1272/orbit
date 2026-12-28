@@ -1,5 +1,44 @@
 # Changes
 
+## 0.15.1 · 2026-12-28
+
+**Upgrading from 0.15.0 or earlier** — Extract 0.15.1 into a
+[fresh directory](README.md#upgrading). Leftover `orbit_*.py` files at the
+top level can shadow modules in `orbit_lib/`.
+
+- Reorganized internal Python modules into `orbit_lib/` (23 modules plus an
+  empty `__init__.py`) while keeping all 6 public entrypoints (`orbitd.py`,
+  `orbit_workspace.py`, `orbit_hub.py`, `orbit.py`, `orbit_ctl.py`,
+  `orbit_runtimes.py`) and 4 external hook scripts (`orbit_status.py`,
+  `orbit_title.py`, `orbit_notify.py`, `orbit_gate.sh`) at the repo root so
+  existing launchers and hooks keep working unchanged.
+- Extended `orbit_runtimes.py` with nested `O_NOFOLLOW` verification,
+  subpackage `forbidden_imports` checking, `"orbit_lib"` overlap protection,
+  and nested `orbit_lib/` SHA-256 bundle export.
+- Run 1–64 structured tasks per batch with 1–32 concurrent workers.
+  **Auto** uses available RAM, live Codex shared-server mode and the active
+  worker count to choose concurrency. Workspace shows host capacity and omits
+  `max_concurrency` in Auto mode so 0.15.0 daemons can use their own default.
+- Board posts and session kills stay responsive while a batch runs. The
+  Workspace proxy waits longer for batch replies. The Batch dialog displays
+  concise errors as plain text, including HTTP 413 for oversized requests.
+- Expanded Workspace Grid view from 2×2 (4 panes) to a dynamic up-to-16-pane
+  grid with multi-column Coordinator Split scaling for 8–16+ worker groups.
+- Inline `agy` and `codex` sessions preserve scrollback and text selection
+  at every replay size. Workspace no longer forces the alternate screen or
+  mouse capture. It enables `autoRepaint` only when the replay contains an
+  alternate-screen entry sequence.
+- Codex uses bracketed paste by default for multiline submissions, including
+  initial prompts, group dispatches and direct input. A per-PTY lock keeps
+  keystrokes from interrupting a paste between chunks or during the pause
+  before Enter, which scales with prompt size and line count. On cancellation, Orbit tries
+  to close an open paste with `\x1b[201~`. Group dispatch reports the exact
+  `bytes_written` for each successful delivery.
+- The LAN panel now shows a generic `LAN -> 8080/tcp` hint. The
+  [daemon contract](docs/orbitd-contract.md) covers the new input and batch
+  behavior, and the [Orbit skill](skills/orbit/SKILL.md) now uses the same
+  per-worker RAM estimates as the daemon.
+
 ## 0.15.0 · 2026-12-27
 
 One [local daemon](README.md#try-workspace) still gives you a complete

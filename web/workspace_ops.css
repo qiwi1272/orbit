@@ -48,6 +48,9 @@
 .batch-modal .ops-row small { font-family: var(--mono); margin-right: auto; }
 .batch-modal .batch-limit, .batch-modal .batch-post { display: flex; align-items: center; }
 .batch-limit input { width: 4.5rem; }
+.batch-capacity { font-size: 12px; color: var(--muted); }
+.batch-capacity:empty { display: none; }
+.batch-capacity.ops-warn { color: var(--gold); }
 .batch-post input { width: 16px; height: 16px; margin: 0; accent-color: var(--mint); }
 .batch-result code, .doctor-check code { font: 12px/1.5 var(--mono); }
 .batch-result pre, .prune-paths pre {

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 
-_path = Path(__file__).resolve().parents[1] / "orbit_pty.py"
+_path = Path(__file__).resolve().parents[1] / "orbit_lib" / "orbit_pty.py"
 _spec = importlib.util.spec_from_file_location("orbit_pty", _path)
 orbit_pty = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(orbit_pty)
@@ -115,6 +115,77 @@ print("complete" if data == bytes(range(256)) * 512 else "corrupt")
         await asyncio.wait_for(self.backend.write(1, bytes(range(256)) * 512), 5)
         await collect(stream)
         self.assertIn(b"complete", self.backend.snapshot(1)["buffer"])
+
+    async def start_raw_echo(self):
+        argv = python("""
+import os, tty
+tty.setraw(0)
+print("ready")
+while True:
+    os.write(1, os.read(0, 4096))
+""")
+        await self.backend.spawn(1, argv, "/")
+        await self.wait_for_output(b"ready\n")
+
+    async def test_write_all_keeps_keystrokes_after_paste_and_enter(self):
+        await self.start_raw_echo()
+        sleeping = asyncio.Event()
+        closer = b"\x1b[201~"
+        writes = [(b"\x1b[200~first\n", 0.02), (b"second" + closer, 0.02), (b"\r", 0)]
+
+        async def sleep(delay):
+            sleeping.set()
+            await asyncio.sleep(delay)
+
+        async def type_key():
+            await sleeping.wait()
+            await self.backend.write(1, b"X")
+
+        count, _ = await asyncio.wait_for(asyncio.gather(
+            self.backend.write_all(1, writes, sleep=sleep, paste_closer=closer), type_key(),
+        ), 5)
+        expected = b"\x1b[200~first\nsecond\x1b[201~\r"
+        self.assertEqual(count, len(expected))
+        await self.wait_for_output(b"X")
+        self.assertEqual(self.backend.snapshot(1)["buffer"], b"ready\n" + expected + b"X")
+
+    async def test_write_all_cancellation_closes_paste_without_enter(self):
+        await self.start_raw_echo()
+        sleeping = asyncio.Event()
+
+        async def sleep(delay):
+            sleeping.set()
+            await asyncio.Event().wait()
+
+        writes = [(b"\x1b[200~first\n", 0.02), (b"second\x1b[201~", 0), (b"\r", 0)]
+        task = asyncio.create_task(self.backend.write_all(
+            1, writes, sleep=sleep, paste_closer=b"\x1b[201~",
+        ))
+        await asyncio.wait_for(sleeping.wait(), 5)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(self.backend.write(1, b"X"), 5)
+        await self.wait_for_output(b"X")
+        self.assertEqual(self.backend.snapshot(1)["buffer"], b"ready\n\x1b[200~first\n\x1b[201~X")
+
+    async def test_write_all_preserves_timeout_when_closing_paste_fails(self):
+        session = orbit_pty.PtySession(1, 80, 24)
+        attempts = []
+        closer = b"\x1b[201~"
+
+        async def write(chunk):
+            attempts.append(chunk)
+            if chunk == closer:
+                raise BrokenPipeError()
+            if chunk == b"blocked":
+                await asyncio.Event().wait()
+
+        writes = [(b"\x1b[200~", 0), (b"blocked", 0), (closer, 0), (b"\r", 0)]
+        with patch.object(session, "_write_raw", write):
+            with self.assertRaisesRegex(RuntimeError, "Session input timed out"):
+                await session.write_all(writes, per_write_timeout=0.02, paste_closer=closer)
+        self.assertEqual(attempts, [b"\x1b[200~", b"blocked", closer])
 
     async def test_ring_tail_and_slow_subscriber(self):
         argv = python("import sys; input(); sys.stdout.buffer.write(b'0123456789' * 200000 + b'end')")

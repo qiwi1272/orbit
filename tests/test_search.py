@@ -9,7 +9,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-_spec = importlib.util.spec_from_file_location("orbit_search", ROOT / "orbit_search.py")
+_spec = importlib.util.spec_from_file_location("orbit_search", ROOT / "orbit_lib" / "orbit_search.py")
 search = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(search)
 store = search.store

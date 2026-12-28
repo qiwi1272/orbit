@@ -10,8 +10,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 import orbit
-import orbit_chrome as chrome
-import orbit_launch as launcher
+from orbit_lib import orbit_chrome as chrome
+from orbit_lib import orbit_launch as launcher
 import orbit_status as status
 
 

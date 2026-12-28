@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import orbit_agent_kit as kit
+from orbit_lib import orbit_agent_kit as kit
 import orbit_ctl
 
 
@@ -476,7 +476,7 @@ class AgentKitTests(KitFixture):
 
     def cli(self, *args, expected=0):
         result = subprocess.run(
-            [sys.executable, "-I", "-B", self.source / "orbit_agent_kit.py", *args],
+            [sys.executable, "-I", "-B", self.source / "orbit_lib" / "orbit_agent_kit.py", *args],
             env={"HOME": str(self.home)}, cwd=self.base, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, expected, result.stderr)
@@ -484,7 +484,8 @@ class AgentKitTests(KitFixture):
         return json.loads(result.stdout) if "--json" in args else result.stdout
 
     def test_isolated_cli_defaults_preview_install_status(self):
-        shutil.copyfile(kit.__file__, self.source / "orbit_agent_kit.py")
+        (self.source / "orbit_lib").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(kit.__file__, self.source / "orbit_lib" / "orbit_agent_kit.py")
         initial = self.cli("status", "--json", expected=1)
         self.assertFalse(initial["ok"])
         preview = self.cli("install", "--dry-run", "--json")
@@ -499,7 +500,8 @@ class AgentKitTests(KitFixture):
         self.assertIn(str(self.launcher), self.cli())
 
     def test_isolated_cli_explicit_locations_repeated_flags_and_safe_errors(self):
-        shutil.copyfile(kit.__file__, self.source / "orbit_agent_kit.py")
+        (self.source / "orbit_lib").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(kit.__file__, self.source / "orbit_lib" / "orbit_agent_kit.py")
         extra = self.base / "rules/AGENTS.md"
         flags = ["--json", "--source-dir", self.source, "--bin-dir", self.bin,
                  "--skill-dir", self.targets[0], "--skill-dir", self.targets[1],

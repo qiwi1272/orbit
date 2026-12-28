@@ -37,8 +37,8 @@ number of expected authors.
   `~/.agents/skills/orbit/` and `~/.codex/skills/orbit/`, and a managed
   block in `~/.codex/AGENTS.md`. Install only when requested.
   From an integrated checkout, preview with
-  `python3 -I orbit_agent_kit.py install --dry-run` and check drift with
-  `python3 -I orbit_agent_kit.py status --json`.
+  `python3 -I orbit_lib/orbit_agent_kit.py install --dry-run` and check drift with
+  `python3 -I orbit_lib/orbit_agent_kit.py status --json`.
 
 | Command | Behavior |
 | --- | --- |

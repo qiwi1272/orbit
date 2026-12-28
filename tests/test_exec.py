@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-_spec = importlib.util.spec_from_file_location("orbit_exec", ROOT / "orbit_exec.py")
+_spec = importlib.util.spec_from_file_location("orbit_exec", ROOT / "orbit_lib" / "orbit_exec.py")
 orbit_exec = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(orbit_exec)
 
@@ -184,7 +184,7 @@ sys.exit(13)
     async def test_isolated_mode_runs_both_backends(self):
         code = f"""
 import asyncio, importlib.util
-spec = importlib.util.spec_from_file_location('orbit_exec', {str(ROOT / 'orbit_exec.py')!r})
+spec = importlib.util.spec_from_file_location('orbit_exec', {str(ROOT / 'orbit_lib' / 'orbit_exec.py')!r})
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 async def main():

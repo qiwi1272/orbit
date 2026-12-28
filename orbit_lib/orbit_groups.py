@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 import importlib.util
+import sys
 import inspect
 import os
 from pathlib import Path
@@ -18,11 +19,28 @@ from typing import Any
 
 
 def sibling(name):
-    path = Path(__file__).resolve().with_name(name + ".py")
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    module = sys.modules.get(name) or sys.modules.get(f"orbit_lib.{name}")
+    if module is not None:
+        sys.modules.setdefault(name, module)
+        return module
+    here = Path(__file__).resolve().parent
+    for path in (here / f"{name}.py", here.parent / f"{name}.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            alias = f"orbit_lib.{name}" if path.parent.name == "orbit_lib" else None
+            if alias:
+                sys.modules.setdefault(alias, module)
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                if alias and sys.modules.get(alias) is module:
+                    sys.modules.pop(alias, None)
+                raise
+            return module
+    raise FileNotFoundError(f"Orbit module not found: {name}")
 
 
 store = sibling("orbit_db")
@@ -331,8 +349,9 @@ async def dispatch(
         try:
             result = runner(sid, payload)
             if inspect.isawaitable(result):
-                await result
-            return {"session_id": sid, "status": "delivered", "bytes_written": len(payload)}
+                result = await result
+            written = result if isinstance(result, int) and not isinstance(result, bool) else len(payload)
+            return {"session_id": sid, "status": "delivered", "bytes_written": written}
         except Exception:
             # Internal runner exceptions may contain host paths or credentials.
             return {"session_id": sid, "status": "error", "error": "Session delivery failed."}

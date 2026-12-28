@@ -30,15 +30,16 @@ loopback and use SSH from trusted devices.
    available. Start in small batches and recheck memory, CPU and headroom
    before adding workers. The estimate cannot predict build or test peaks.
 
-## Install the four modules
+## Install the hub bundle
 
-From the Orbit checkout, verify the SSH host key and check for Python 3.9+
-on the hub host. The hub needs only the standard library and these four files.
+From the Orbit checkout, export the `hub` bundle (`orbit_hub.py` plus
+`orbit_lib/`), verify the SSH host key, and check for Python 3.9+ on the hub
+host. The hub needs only the standard library and these files.
 
 ```sh
+python3 -I orbit_runtimes.py export --runtime hub --dest /tmp/orbit-hub-bundle
 ssh hub@192.168.1.21 'python3 --version && install -d -m 700 ~/orbit-hub'
-scp orbit_hub.py orbit_forgejo.py orbit_lan_viewer.py orbit_remotes.py \
-  hub@192.168.1.21:orbit-hub/
+scp -rp /tmp/orbit-hub-bundle/. hub@192.168.1.21:orbit-hub/
 ssh hub@192.168.1.21 'python3 -I -B ~/orbit-hub/orbit_hub.py --help'
 ```
 

@@ -8,11 +8,11 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-_spec = importlib.util.spec_from_file_location("orbit_batch", ROOT / "orbit_batch.py")
+_spec = importlib.util.spec_from_file_location("orbit_batch", ROOT / "orbit_lib" / "orbit_batch.py")
 batch = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(batch)
 store = batch.store
@@ -137,6 +137,33 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(events[0]["summary"], "token=example")
 
 
+class BatchLimitTests(unittest.TestCase):
+    def test_ram_mode_and_active_workers(self):
+        for ram, mode, active, headroom, recommended in (
+            (0, "shared", 0, 0, 1),
+            (4096, "shared", 2, 11, 11),
+            (4096, "embedded", 2, 3, 3),
+            (4096, "embedded", 6, 0, 1),
+            (65536, "shared", 0, 32, 32),
+        ):
+            with self.subTest(ram=ram, mode=mode, active=active):
+                limits = batch.dynamic_batch_limits(
+                    mem_available_mb=ram, codex_shared=mode == "shared", active_workers=active,
+                )
+                self.assertEqual(limits, {
+                    "recommended_concurrency": recommended, "max_concurrency": 32,
+                    "max_tasks": 64, "mem_available_mb": ram,
+                    "headroom_workers": headroom, "mode": mode,
+                })
+
+    def test_unknown_ram_falls_back_to_eight(self):
+        with patch.object(batch.shared, "read_available_memory_mb", return_value=None):
+            limits = batch.dynamic_batch_limits()
+        self.assertIsNone(limits["mem_available_mb"])
+        self.assertEqual(limits["headroom_workers"], 0)
+        self.assertEqual(limits["recommended_concurrency"], 8)
+
+
 class BatchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         stack = ExitStack()
@@ -157,6 +184,57 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         self.backend.run.assert_not_called()
         self.assertEqual(store.list_sessions(self.db), [])
         self.assertEqual(store.list_group_events(self.db, self.gid), [])
+
+    async def assert_peak_concurrency(self, count, expected, **kwargs):
+        active = peak = 0
+
+        async def run(*args, **options):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0)
+            active -= 1
+            return self.backend.run.return_value
+
+        self.backend.run.side_effect = run
+        results = await self.run_batch([self.task] * count, post_board=False, **kwargs)
+        self.assertEqual(len(results), count)
+        self.assertTrue(all(result["state"] == "done" for result in results))
+        self.assertEqual(peak, expected)
+
+    async def test_explicit_concurrency_for_full_batch(self):
+        with patch.object(batch, "dynamic_batch_limits") as limits:
+            for workers in (16, 32):
+                with self.subTest(workers=workers):
+                    await self.assert_peak_concurrency(64, workers, max_concurrency=workers)
+            limits.assert_not_called()
+
+    async def test_automatic_concurrency_uses_current_ram(self):
+        with patch.object(batch.shared, "read_available_memory_mb", side_effect=[4096, 0]):
+            await self.assert_peak_concurrency(16, 13, max_concurrency=None)
+            await self.assert_peak_concurrency(4, 1)
+
+    async def test_automatic_concurrency_accounts_for_embedded_workers(self):
+        with patch.object(batch.shared, "read_available_memory_mb", return_value=4096):
+            await self.assert_peak_concurrency(8, 3, max_concurrency=None,
+                                               codex_shared=False, active_workers=2)
+
+    async def test_invalid_capacity_inputs_rejected_before_work(self):
+        for limit in (None, 2):
+            with self.subTest(limit=limit), self.assertRaisesRegex(
+                    ValueError, "codex_shared must be a boolean"):
+                await self.run_batch([self.task], max_concurrency=limit, codex_shared=1)
+            for value in (-1, True, False, 1.5):
+                with self.subTest(limit=limit, value=value), self.assertRaisesRegex(
+                        ValueError, "active_workers must be a non-negative integer"):
+                    await self.run_batch([self.task], max_concurrency=limit, active_workers=value)
+        self.assert_no_work()
+
+    async def test_automatic_concurrency_caps_slots_at_task_count(self):
+        with patch.object(batch.shared, "read_available_memory_mb", return_value=65536):
+            with patch.object(asyncio, "Semaphore", wraps=asyncio.Semaphore) as slots:
+                await self.assert_peak_concurrency(3, 3)
+                slots.assert_called_once_with(3)
 
     async def test_concurrency_cap_and_input_order_despite_late_first_result(self):
         active = peak = 0
@@ -232,7 +310,10 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
             {"state": "error", "exit_code": 3, "summary": "Failed " + "f" * 64},
             {"state": "done", "exit_code": 0, "summary": "Ready"},
         ]
-        results = await self.run_batch([self.task] * 3, max_concurrency=1)
+        deltas = []
+        results = await self.run_batch([self.task] * 3, max_concurrency=1,
+                                       on_worker_delta=deltas.append)
+        self.assertEqual(deltas, [1, -1] * 3)
         self.assertEqual([r["state"] for r in results], ["error", "error", "done"])
         self.assertEqual([r["exit_code"] for r in results], [None, 3, 0])
         self.assertEqual(results[1]["summary"], "Failed [redacted]")
@@ -268,11 +349,15 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         self.backend.run.side_effect = wait_forever
-        pending = asyncio.create_task(self.run_batch([self.task] * 2, max_concurrency=1))
+        deltas = []
+        pending = asyncio.create_task(self.run_batch([self.task] * 2, max_concurrency=1,
+                                                     on_worker_delta=deltas.append))
         await asyncio.wait_for(started.wait(), timeout=5)
+        self.assertEqual(deltas, [1])
         pending.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await pending
+        self.assertEqual(deltas, [1, -1])
         session, = store.list_sessions(self.db)
         self.assertEqual(session["state"], "error")
 
@@ -294,10 +379,10 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_no_work()
 
     async def test_limits_and_missing_group(self):
-        for value in (True, False, 0, 5, 1.5, "2", None):
+        for value in (True, False, -1, 0, 33, 1.5, "2"):
             with self.subTest(concurrency=value), self.assertRaises(ValueError):
                 await self.run_batch([self.task], max_concurrency=value)
-        for tasks in (None, {}, [], [self.task] * 13):
+        for tasks in (None, {}, [], [self.task] * 65):
             with self.subTest(tasks=tasks), self.assertRaises(ValueError):
                 await self.run_batch(tasks)
         with self.assertRaises(ValueError):
@@ -305,7 +390,6 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(LookupError):
             await batch.run_structured_batch(self.backend, self.db, self.gid + 1, [self.task])
         self.assert_no_work()
-        self.assertEqual(len(await self.run_batch([self.task] * 12, max_concurrency=4)), 12)
 
 
 if __name__ == "__main__":

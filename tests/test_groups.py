@@ -9,10 +9,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-import orbit_db as store
-import orbit_groups as groups
+from orbit_lib import orbit_db as store
+from orbit_lib import orbit_groups as groups
 
 
 class GroupTests(unittest.IsolatedAsyncioTestCase):
@@ -80,6 +80,16 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["event"]["session_id"], self.lead)
         self.assertEqual(result["event"]["kind"], "dispatch")
         self.assertEqual(groups.list_board(self.db, self.gid), [result["event"]])
+
+    async def test_dispatch_uses_integer_byte_count_or_falls_back_to_payload(self):
+        for runner in (Mock, AsyncMock):
+            for returned, expected in ((16, 16), (0, 0), (None, 4), (True, 4), (False, 4)):
+                with self.subTest(runner=runner, returned=returned):
+                    result = await groups.dispatch(self.db, self.gid, "a\nb",
+                                                   runner(return_value=returned), target=[self.a])
+                    self.assertEqual(result["results"], [
+                        {"session_id": self.a, "status": "delivered", "bytes_written": expected},
+                    ])
 
     async def test_individual_prompts_partial_failure_and_direct_targets(self):
         write = Mock(side_effect=[RuntimeError("Exited."), None])

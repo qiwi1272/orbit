@@ -10,7 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-import orbit_forgejo as forgejo
+from orbit_lib import orbit_forgejo as forgejo
 
 
 TOKEN = "fictional-test-pat"

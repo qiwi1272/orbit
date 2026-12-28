@@ -1,4 +1,4 @@
-"""Offline Wave 5 workspace controls, using Orbit's DOM and request interfaces."""
+"""Offline workspace controls, using Orbit's DOM and request interfaces."""
 from pathlib import Path
 import re
 import shutil
@@ -33,7 +33,7 @@ class WorkspaceAssets(unittest.TestCase):
         css = CSS.read_text(encoding="utf-8")
         for factory in ("createHealthBar", "createBatchModal", "createDoctorModal", "createWorktreePruneBar"):
             self.assertRegex(js, rf"\bexport\s+function\s+{factory}\s*\(")
-        for selector in (".health-bar", ".batch-modal", ".doctor-modal", ".prune-bar"):
+        for selector in (".health-bar", ".batch-modal", ".batch-capacity.ops-warn", ".doctor-modal", ".prune-bar"):
             self.assertIn(selector, css)
 
     def test_routes_match_daemon_contract(self):
@@ -49,6 +49,7 @@ class WorkspaceAssets(unittest.TestCase):
             "/api/groups/<id>/batch",
             "/api/groups/<id>/health",
             "/api/projects/<id>/worktrees/prune",
+            "/api/shared-servers",
         })
 
 
@@ -62,7 +63,7 @@ class WorkspaceBehavior(unittest.TestCase):
 
             function node(tag, className = "", textContent = "") {
               return {
-                tag, className, textContent, value: "", disabled: false, children: [], dataset: {},
+                tag, className, textContent, value: "", disabled: false, children: [], dataset: {}, style: {},
                 append(...items) { this.children.push(...items); },
                 replaceChildren(...items) { this.children = items; this.textContent = ""; },
                 setAttribute(key, value) { this[key] = value; },
@@ -77,11 +78,13 @@ class WorkspaceBehavior(unittest.TestCase):
             const field = (el, name) => all(el).find(item => item.name === name);
             const text = el => all(el).map(item => item.textContent).join(" ");
             const calls = [], completed = [];
-            let response, controller = true;
+            const sharedCall = ["GET", "/api/shared-servers", undefined];
+            let response, sharedResponse, controller = true;
             function request(path, data, method = data ? "POST" : "GET") {
               calls.push([method, path, data]);
-              if (response instanceof Error) throw response;
-              return response;
+              const result = path === "/api/shared-servers" ? sharedResponse : response;
+              if (result instanceof Error) throw result;
+              return result;
             }
             const helpers = {node, button, icon: () => node("svg"), request, writable: () => controller};
             const batch = () => createBatchModal({...helpers, group: {id: 7},
@@ -149,14 +152,154 @@ class WorkspaceBehavior(unittest.TestCase):
             harness.value = "codex";
             harness.onchange();
             assert.ok(!effort.lastElementChild.disabled);
-            for (let i = 0; i < 12; i++) add.onclick();
-            assert.equal(rows().length, 12);
+            for (let i = 0; i < 64; i++) add.onclick();
+            assert.equal(rows().length, 64);
+            assert.equal(tags(form, "small")[0].textContent, "64 / 64");
             assert.ok(add.disabled && !remove().disabled);
-            field(rows()[11], "title").value = "last";
-            for (let i = 0; i < 11; i++) remove().onclick();
+            field(rows()[63], "title").value = "last";
+            for (let i = 0; i < 63; i++) remove().onclick();
             assert.equal(rows().length, 1);
+            assert.equal(tags(form, "small")[0].textContent, "1 / 64");
             assert.equal(field(form, "title").value, "last");
             assert.ok(!add.disabled && remove().disabled);
+        """)
+
+    def test_batch_capacity_and_full_size_requests(self):
+        self.run_module("""
+            sharedResponse = {capacity: {headroom_workers: 21, mode: "shared", mem_available_mb: 6656}};
+            const form = batch(), limit = field(form, "max_concurrency");
+            assert.deepEqual([limit.type, limit.min, limit.max, limit.required], ["number", 1, 32, false]);
+            assert.deepEqual([limit.value, limit.placeholder], ["", "Auto"]);
+            await Promise.resolve();
+            const hint = all(form).find(el => el.className === "batch-capacity");
+            assert.equal(hint.textContent, "Host headroom: 21 workers (shared · 6.5 GiB avail)");
+            assert.deepEqual([limit.value, limit.placeholder], ["", "Auto (16)"]);
+            assert.deepEqual(calls, [sharedCall]);
+
+            const add = action(form, "Add task");
+            for (let i = 1; i < 64; i++) add.onclick();
+            for (const prompt of tags(form, "textarea")) prompt.value = "Review";
+            response = {results: Array(64).fill({state: "done"})};
+            await submit(form);
+            assert.ok(!("max_concurrency" in calls[1][2]));
+            limit.value = "32";
+            limit.oninput();
+            assert.match(hint.className, /ops-warn/);
+            assert.match(hint.textContent, /exceeds headroom/);
+            assert.ok(!action(form, "Run batch").disabled);
+            await submit(form);
+            assert.deepEqual(calls.slice(1).map(([method, path, body]) =>
+              [method, path, body.tasks.length, body.max_concurrency]), [
+                ["POST", "/api/groups/7/batch", 64, undefined],
+                ["POST", "/api/groups/7/batch", 64, 32]
+              ]);
+            assert.equal(completed.length, 2);
+            limit.value = "21";
+            limit.oninput();
+            assert.doesNotMatch(hint.className, /ops-warn/);
+            assert.doesNotMatch(hint.textContent, /exceeds headroom/);
+        """)
+
+    def test_batch_capacity_arrives_during_submit(self):
+        self.run_module("""
+            for (const value of ["", "7"]) {
+              let capacityReady, batchDone;
+              sharedResponse = new Promise(resolve => capacityReady = resolve);
+              response = new Promise(resolve => batchDone = resolve);
+              const form = batch(), limit = field(form, "max_concurrency");
+              field(form, "prompt").value = "Review";
+              if (value) {
+                limit.value = value;
+                limit.oninput();
+              }
+              const pending = submit(form);
+              const payload = {tasks: [{harness: "codex", title: "", prompt: "Review"}], post_board: true};
+              if (value) payload.max_concurrency = 7;
+              assert.deepEqual(calls.at(-1), ["POST", "/api/groups/7/batch", payload]);
+              capacityReady({capacity: {headroom_workers: 2}});
+              await sharedResponse;
+              assert.ok(limit.disabled);
+              assert.deepEqual([limit.value, limit.placeholder], [value, "Auto (2)"]);
+              const hint = all(form).find(el => el.className.includes("batch-capacity"));
+              assert.equal(hint.className, value ? "batch-capacity ops-warn" : "batch-capacity");
+              assert.equal(hint.textContent, "Host headroom: 2 workers" + (value ? " · Limit exceeds headroom" : ""));
+              batchDone({results: [{state: "done"}]});
+              await pending;
+              assert.ok(!limit.disabled);
+              assert.equal(limit.value, value);
+            }
+        """)
+
+    def test_batch_auto_omits_large_suggestion_for_legacy_daemon(self):
+        self.run_module("""
+            // Version 0.15.0 defaults to 3 and rejects explicit limits above 4.
+            sharedResponse = {capacity: {headroom_workers: 12}};
+            const form = batch(), limit = field(form, "max_concurrency");
+            await Promise.resolve();
+            assert.equal(limit.placeholder, "Auto (12)");
+            field(form, "prompt").value = "Review";
+            response = {results: [{state: "done"}]};
+            await submit(form);
+            assert.ok(!("max_concurrency" in calls.at(-1)[2]));
+        """)
+
+    def test_batch_capacity_preserves_edits_and_renders_plain_text(self):
+        self.run_module("""
+            let finish;
+            sharedResponse = new Promise(resolve => finish = resolve);
+            const form = batch(), limit = field(form, "max_concurrency");
+            for (const value of ["10", "8"]) {
+              limit.value = value;
+              limit.oninput();
+            }
+            finish({capacity: {headroom_workers: 3, mode: "<b>embedded</b>", mem_available_mb: null}});
+            await sharedResponse;
+            assert.equal(limit.value, "8");
+            const hint = all(form).find(el => el.className.includes("batch-capacity"));
+            assert.ok(hint.textContent.includes("Host headroom: 3 workers (<b>embedded</b>)"));
+            assert.equal(hint.children.length, 0);
+            assert.match(hint.className, /ops-warn/);
+        """)
+
+    def test_batch_low_headroom_keeps_submit_enabled(self):
+        self.run_module("""
+            sharedResponse = {capacity: {headroom_workers: 0, mode: "embedded"}};
+            const form = batch(), limit = field(form, "max_concurrency");
+            await Promise.resolve();
+            assert.deepEqual([limit.value, limit.placeholder], ["", "Auto (1)"]);
+            const hint = all(form).find(el => el.className === "batch-capacity");
+            assert.equal(hint.textContent, "Host headroom: 0 workers (embedded)");
+            limit.value = "1";
+            limit.oninput();
+            assert.match(hint.textContent, /Limit exceeds headroom/);
+            limit.value = "";
+            limit.oninput();
+            assert.equal(hint.className, "batch-capacity");
+            assert.equal(hint.textContent, "Host headroom: 0 workers (embedded)");
+            assert.ok(!action(form, "Run batch").disabled);
+            field(form, "prompt").value = "Review";
+            response = {results: [{state: "done"}]};
+            await submit(form);
+            assert.ok(!("max_concurrency" in calls.at(-1)[2]));
+        """)
+
+    def test_batch_capacity_unavailable(self):
+        self.run_module("""
+            for (const unavailable of [Error("unsupported"), Promise.reject(Error("offline")),
+                                       Error("Unknown route."), undefined, {capacity: {headroom_workers: null}}]) {
+              sharedResponse = unavailable;
+              response = Error("offline");
+              const form = batch();
+              await Promise.resolve();
+              const limit = field(form, "max_concurrency");
+              assert.deepEqual([limit.value, limit.placeholder], ["", "Auto"]);
+              assert.doesNotMatch(text(form), /unsupported|offline|headroom/);
+              field(form, "prompt").value = "Review";
+              response = {results: [{state: "done"}]};
+              await submit(form);
+              assert.ok(!("max_concurrency" in calls.at(-1)[2]));
+              assert.match(text(form), /Batch complete/);
+            }
         """)
 
     def test_batch_request_pending_and_results(self):
@@ -176,11 +319,11 @@ class WorkspaceBehavior(unittest.TestCase):
             assert.equal(tags(form, "article").length, 2);
             assert.match(text(form), /Pending/);
             await submit(form);
-            assert.deepEqual(calls, [["POST", "/api/groups/7/batch", {
+            assert.deepEqual(calls, [sharedCall, ["POST", "/api/groups/7/batch", {
               tasks: [
                 {harness: "codex", title: "Review", prompt: "Review\nchanges", effort: "ultra"},
                 {harness: "agy", title: "", prompt: "Run tests"}
-              ], max_concurrency: 3, post_board: true
+              ], post_board: true
             }]]);
             const data = {group_id: 7, results: [
               {session_id: 42, state: "done", exit_code: 0, summary: "<b>done</b> token=[redacted]"},
@@ -198,27 +341,34 @@ class WorkspaceBehavior(unittest.TestCase):
         """)
 
     def test_batch_validation_and_failed_request(self):
-        self.run_module("""
+        self.run_module(r"""
             const form = batch(), limit = field(form, "max_concurrency");
             field(form, "prompt").value = "   ";
             await submit(form);
             field(form, "prompt").value = "Review";
-            for (const value of ["0", "1.5", "5", "invalid"]) {
+            for (const value of ["0", "1.5", "33", "invalid"]) {
               limit.value = value;
               await submit(form);
+              assert.ok(text(form).includes("Choose a concurrency limit from 1 to 32."));
             }
-            assert.equal(calls.length, 0);
-            limit.value = "4";
+            assert.deepEqual(calls, [sharedCall]);
+            limit.value = "32";
             field(form, "post_board").checked = false;
             field(form, "effort").value = "max";
-            response = Error("private detail");
+            response = Promise.reject(Error("  HTTP 413:\n  <b>Too large</b>\t" + "x".repeat(200)));
             await submit(form);
-            assert.equal(calls[0][2].max_concurrency, 4);
-            assert.equal(calls[0][2].post_board, false);
-            assert.equal(calls[0][2].tasks[0].effort, "max");
+            assert.equal(calls[1][2].max_concurrency, 32);
+            assert.equal(calls[1][2].post_board, false);
+            assert.equal(calls[1][2].tasks[0].effort, "max");
             assert.equal(completed.length, 0);
             assert.equal(tags(form, "article").length, 0);
-            assert.doesNotMatch(text(form), /private detail/);
+            const info = all(form).find(el => el.className === "ops-status");
+            const detail = "HTTP 413: <b>Too large</b> ".padEnd(140, "x");
+            assert.equal(info.textContent, "Batch failed: " + detail + " · Check group activity before retrying.");
+            assert.equal(info.children.length, 0);
+            response = Error("   ");
+            await submit(form);
+            assert.equal(info.textContent, "Batch results unavailable. Check group activity before retrying.");
             assert.ok(!action(form, "Run batch").disabled);
         """)
 
@@ -234,7 +384,7 @@ class WorkspaceBehavior(unittest.TestCase):
             await submit(form);
             await bar.preview();
             await action(bar.element, "Prune clean orphans").onclick();
-            assert.deepEqual(calls, []);
+            assert.deepEqual(calls, [sharedCall]);
             controller = true;
             const open = batch();
             action(open, "Add task").onclick();
@@ -243,7 +393,7 @@ class WorkspaceBehavior(unittest.TestCase):
             action(open, "Remove").onclick();
             await submit(open);
             assert.equal(tags(open, "fieldset").length, 2);
-            assert.deepEqual(calls, []);
+            assert.deepEqual(calls, [sharedCall, sharedCall]);
         """)
 
     def test_doctor_categories_and_network_opt_in(self):

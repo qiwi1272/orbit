@@ -8,6 +8,7 @@ from contextlib import ExitStack
 import http.client
 from http import HTTPStatus
 import importlib.util
+import sys
 import json
 import math
 import mimetypes
@@ -22,11 +23,28 @@ from urllib.parse import unquote, urlsplit
 
 
 def sibling(name):
-    path = Path(__file__).resolve().with_name(name + ".py")
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    module = sys.modules.get(name) or sys.modules.get(f"orbit_lib.{name}")
+    if module is not None:
+        sys.modules.setdefault(name, module)
+        return module
+    here = Path(__file__).resolve().parent
+    for path in (here / f"{name}.py", here / "orbit_lib" / f"{name}.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            alias = f"orbit_lib.{name}" if path.parent.name == "orbit_lib" else None
+            if alias:
+                sys.modules.setdefault(alias, module)
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                if alias and sys.modules.get(alias) is module:
+                    sys.modules.pop(alias, None)
+                raise
+            return module
+    raise FileNotFoundError(f"Orbit module not found: {name}")
 
 
 orbit_remotes = sibling("orbit_remotes")
@@ -42,6 +60,7 @@ MAX_IMPORT_BODY = 9 * 1024 * 1024
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 _WEB_ROOT = Path(__file__).resolve().with_name("web")
 _ROUTE = re.compile(r"/d/([^/]+)(/api/.+|/ws/sessions/[0-9]+)")
+_LONG_API = re.compile(r"^/api/groups/[0-9]+/batch$")
 _SECURITY = ("Cache-Control: no-store", "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY")
 
 
@@ -298,7 +317,7 @@ async def _discard_upload(reader):
 class WorkspaceServer:
     def __init__(self, *, host=DEFAULT_WORKSPACE_HOST, port=DEFAULT_WORKSPACE_PORT,
                  local_daemon=DEFAULT_LOCAL_DAEMON, remotes_path=None, web_root=None,
-                 timeout=5.0, probe_fetcher=None):
+                 timeout=5.0, long_timeout=600.0, probe_fetcher=None):
         if not isinstance(host, str) or host.lower() not in _LOOPBACK:
             raise ValueError("Workspace requires a loopback bind address.")
         if type(port) is not int or not 0 <= port <= 65535:
@@ -307,12 +326,15 @@ class WorkspaceServer:
             raise ValueError("Workspace requires a loopback local daemon.")
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Expected a positive timeout.")
+        if not math.isfinite(long_timeout) or long_timeout <= 0:
+            raise ValueError("Expected a positive long_timeout.")
         self.host = "127.0.0.1" if host.lower() == "localhost" else host
         self.port = port
         self.local_daemon = orbit_remotes.validate_profile({"name": "local", "url": local_daemon})["url"]
         self.remotes_path = remotes_path
         self.web_root = _WEB_ROOT if web_root is None else Path(web_root)
         self.timeout = timeout
+        self.long_timeout = float(long_timeout)
         self.probe_fetcher = probe_fetcher
         self.server = None
         self._clients = set()
@@ -358,7 +380,7 @@ class WorkspaceServer:
         if probe:
             rows = await asyncio.gather(*(self._probe(profile) for profile in profiles))
         else:
-            result["version"] = "0.15.0"
+            result["version"] = "0.15.1"
             rows = orbit_lan_viewer.redact_value(list(profiles))
         for profile, row in zip(profiles, rows):
             loopback = is_loopback_url(profile["url"])
@@ -413,8 +435,11 @@ class WorkspaceServer:
                 remote_writer.write(_upstream_head(request, base, path, websocket))
                 remote_writer.write(request.body)
                 await asyncio.wait_for(remote_writer.drain(), self.timeout)
+                reply_timeout = (self.long_timeout
+                                 if request.method == "POST" and _LONG_API.fullmatch(path)
+                                 else self.timeout)
                 reply = _daemon_reply(remote_reader, profile["name"], websocket)
-                head, length, upgrade = await asyncio.wait_for(reply, self.timeout)
+                head, length, upgrade = await asyncio.wait_for(reply, reply_timeout)
             except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError,
                     asyncio.LimitOverrunError):
                 raise _offline() from None

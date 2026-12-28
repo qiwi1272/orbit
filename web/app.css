@@ -156,9 +156,16 @@ main, #workspace, #stage, #projects, .screen, .primary-pane .pane { flex: 1; }
 .deck-link { max-width: 35%; display: inline-block; }
 .deck-link svg { vertical-align: middle; margin-right: 6px; }
 #stage { min-height: 0; display: grid; gap: var(--gap); grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
-#stage.grid { grid-template: repeat(2, minmax(0, 1fr)) / repeat(2, minmax(0, 1fr)); }
-#stage.grid > :only-child, #stage.grid > .empty { grid-area: 1 / 1 / -1 / -1; }
-#stage.grid > :first-child:nth-last-child(2), #stage.grid > :nth-child(2):last-child { grid-row: span 2; }
+#stage.grid {
+  grid-template-columns: repeat(var(--grid-cols, 2), minmax(0, 1fr));
+  grid-template-rows: none;
+  grid-auto-rows: minmax(0, 1fr);
+}
+#stage.grid[data-panes="3"] > :first-child { grid-row: span 2; }
+#stage.grid:has(> .pane:nth-child(5)) {
+  grid-auto-rows: minmax(210px, 1fr);
+  overflow-y: auto;
+}
 .empty {
   align-items: center; justify-content: safe center; padding: 18px; text-align: center;
   gap: 12px; overflow: auto; background: radial-gradient(ellipse at 50% 45%, #19344266, transparent 55%);
@@ -212,6 +219,12 @@ main, #workspace, #stage, #projects, .screen, .primary-pane .pane { flex: 1; }
   .screen { padding: 8px; }
   .screen pre, .probe { font-size: 13px; }
 }
+@container (max-width: 270px) {
+  .pane header { height: auto; flex-wrap: wrap; gap: 0 4px; padding: 4px 6px; }
+  .pane header strong { flex: 1; }
+  .pane header::after { content: ""; flex-basis: 100%; }
+  .pane header .icon { order: 1; padding: 2px; }
+}
 
 /* Coordinator and workers above the dispatch composer and event log */
 .deck {
@@ -232,6 +245,9 @@ main, #workspace, #stage, #projects, .screen, .primary-pane .pane { flex: 1; }
 .workers .actions button { padding: 7px 12px; font-size: 13px; }
 @media (min-width: 1550px) {
   .workers:has(.pane:nth-child(3)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .deck:has(.workers > .pane:nth-child(7)) { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+  .workers:has(.pane:nth-child(7)) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .workers:has(.pane:nth-child(13)) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 .composer { padding: 0 12px 11px; gap: 7px; }
 .composer header { padding: 0 2px; height: 40px; }

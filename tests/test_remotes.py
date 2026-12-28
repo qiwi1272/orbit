@@ -11,7 +11,7 @@ from types import MappingProxyType
 import unittest
 from unittest.mock import patch
 
-import orbit_remotes as remotes
+from orbit_lib import orbit_remotes as remotes
 
 
 BOOKMARK = {"name": "dev", "url": "http://127.0.0.1:4781"}

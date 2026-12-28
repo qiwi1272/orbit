@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-_spec = importlib.util.spec_from_file_location("orbit_portable", ROOT / "orbit_portable.py")
+_spec = importlib.util.spec_from_file_location("orbit_portable", ROOT / "orbit_lib" / "orbit_portable.py")
 portable = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(portable)
 store = portable.store
@@ -83,7 +83,7 @@ class DirectoryTests(unittest.TestCase):
                                     [(10, "accounts"), (20, "chat_groups"), (30, "sessions")])
         bundle = self.bundle
         self.assertEqual(bundle["schema"], 1)
-        self.assertEqual(bundle["orbit_version"], "0.15.0")
+        self.assertEqual(bundle["orbit_version"], "0.15.1")
         self.assertIs(type(bundle["exported_at"]), int)
         self.assertEqual(bundle["sessions"][0]["state"], "exited")
         self.assertNotIn("pid", bundle["sessions"][0])

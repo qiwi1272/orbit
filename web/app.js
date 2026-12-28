@@ -746,6 +746,7 @@ function manageProject(p) {
 }
 
 // Navigation and view selection
+const MAX_GRID_PANES = 16;
 const narrow = matchMedia("(max-width: 820px)");
 const projectGroups = () => groups.filter(g => g.project_id === project?.id);
 const chats = () => sessions.filter(s => s.project_id === project?.id && !s.group_id);
@@ -864,6 +865,14 @@ function welcome(title, subtitle, ...actions) {
   return el;
 }
 
+function gridSessions(all, active) {
+  if (!active) return [];
+  const priority = s => s.state === "running" ? 0 : terminalState(s.state) ? 2 : 1;
+  const others = all.filter(s => s.id !== active.id);
+  others.sort((a, b) => priority(a) - priority(b));
+  return [active, ...others].slice(0, MAX_GRID_PANES);
+}
+
 function render() {
   const all = sessions.filter(s => s.project_id === project?.id);
   if (group?.project_id !== project?.id) group = null;
@@ -876,10 +885,19 @@ function render() {
     group = find(groups, session?.group_id);
   }
   const split = view === "split" && group;
-  const visible = split ? [session, ...workers(group)].filter(Boolean) :
-    view === "grid" && session ? [session, ...all.filter(s => s.id !== session.id)].slice(0, 4) :
-    session ? [session] : [];
-  const title = split ? group.name : view === "grid" ? "2×2 Grid" : session && label(session);
+  let visible, title;
+  if (view === "grid") {
+    visible = gridSessions(all, session);
+    const cols = Math.ceil(Math.sqrt(visible.length || 1));
+    stage.style.setProperty("--grid-cols", String(cols));
+    stage.dataset.panes = String(visible.length);
+    title = visible.length ? `Grid (${visible.length})` : "Grid";
+  } else {
+    visible = split ? [session, ...workers(group)].filter(Boolean) : session ? [session] : [];
+    title = split ? group.name : session && label(session);
+    stage.style.removeProperty("--grid-cols");
+    delete stage.dataset.panes;
+  }
   document.title = (title || project?.name) ? `${title || project.name} · Orbit` : "Orbit";
   renderRail();
   renderAccount();
@@ -1415,29 +1433,10 @@ function closeStreams() {
 }
 
 const ALT_ENTERS = ["\x1b[?1049h", "\x1b[?1047h", "\x1b[?47h"].map(s => encoder.encode(s));
-const CLEAR_2J = encoder.encode("\x1b[2J");
-const CLEAR_HOME_J = encoder.encode("\x1b[1;1H\x1b[J");
-const CSI_PREFIX = encoder.encode("\x1b[");
-const AGY_RECOVER = encoder.encode(
-  "\x1b[?1049h\x1b[r\x1b[0m\x1b[2J\x1b[H\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[?2004h\x1b[>4;2m\x1b[>5u"
-);
-const CODEX_RECOVER = encoder.encode(
-  "\x1b[?1049h\x1b[r\x1b[0m\x1b[2J\x1b[H\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[?2004h\x1b[>4;0m\x1b[>7u"
-);
 
-function findBytes(haystack, needle, fromEnd = false) {
+function findBytes(haystack, needle) {
   const nLen = needle.length;
   if (!nLen || nLen > haystack.length) return -1;
-  if (fromEnd) {
-    for (let i = haystack.length - nLen; i >= 0; i--) {
-      let ok = true;
-      for (let j = 0; j < nLen; j++) {
-        if (haystack[i + j] !== needle[j]) { ok = false; break; }
-      }
-      if (ok) return i;
-    }
-    return -1;
-  }
   for (let i = 0; i <= haystack.length - nLen; i++) {
     let ok = true;
     for (let j = 0; j < nLen; j++) {
@@ -1456,31 +1455,9 @@ function stripLeadingUtf8Continuation(bytes) {
 
 function prepareInitialReplay(bytes, harness) {
   const hasAlt = ALT_ENTERS.some(seq => findBytes(bytes, seq) >= 0);
-  if (harness === "agy" && !hasAlt && bytes.length > 0) {
-    const last2J = findBytes(bytes, CLEAR_2J, true);
-    let tail;
-    if (last2J >= 0) {
-      tail = bytes.subarray(last2J);
-    } else {
-      const idx = findBytes(bytes.subarray(0, Math.min(bytes.length, 512)), CSI_PREFIX);
-      tail = idx >= 0 ? bytes.subarray(idx) : stripLeadingUtf8Continuation(bytes);
-    }
-    return {chunks: [AGY_RECOVER, tail], autoRepaint: true};
-  }
-  if (harness === "codex" && !hasAlt && bytes.length > 0) {
-    const lastClear = Math.max(findBytes(bytes, CLEAR_2J, true), findBytes(bytes, CLEAR_HOME_J, true));
-    let tail;
-    if (lastClear >= 0) {
-      tail = bytes.subarray(lastClear);
-    } else {
-      const idx = findBytes(bytes.subarray(0, Math.min(bytes.length, 512)), CSI_PREFIX);
-      tail = idx >= 0 ? bytes.subarray(idx) : stripLeadingUtf8Continuation(bytes);
-    }
-    return {chunks: [CODEX_RECOVER, tail], autoRepaint: true};
-  }
   return {
     chunks: [stripLeadingUtf8Continuation(bytes)],
-    autoRepaint: (harness === "agy" || harness === "codex") && bytes.length >= 16384
+    autoRepaint: hasAlt && (harness === "agy" || harness === "codex")
   };
 }
 

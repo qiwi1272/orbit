@@ -1,4 +1,4 @@
-# Orbit 0.15.0 for Linux
+# Orbit 0.15.1 for Linux
 
 Start with [a local shell](../README.md#try-workspace) on Linux with
 Python 3.9 or later. All four [runtimes](runtimes.md) use the Python
@@ -110,8 +110,9 @@ cleanup before removing them.
 
 ### Follow the work
 
-For one-shot tasks choose **Batch** on the group board. Queue up to 12 tasks
-and run one to four at a time. The browser batch uses the project root
+For one-shot tasks choose **Batch** on the group board. Queue up to 64 tasks
+with dynamic RAM-aware concurrency up to 32 (with live host headroom guidance).
+The browser batch uses the project root
 even when interactive workers use separate worktrees. Use independent
 tasks or reduce concurrency to one if they edit the same files. Clear
 **Post to board** to keep result summaries off the shared board.

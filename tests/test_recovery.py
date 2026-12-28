@@ -7,8 +7,8 @@ import sqlite3
 import tempfile
 import unittest
 
-import orbit_db as store
-import orbit_recovery as recovery
+from orbit_lib import orbit_db as store
+from orbit_lib import orbit_recovery as recovery
 
 
 class RecoveryTests(unittest.TestCase):

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 import hashlib
 import importlib.util
+import sys
 import json
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def _repo_files() -> tuple[Path, ...]:
     paths = [
         *ROOT.glob("orbit*.py"),
+        *(ROOT / "orbit_lib").glob("*.py"),
         *(p for p in (ROOT / "web").iterdir() if p.is_file() and p.suffix in (".html", ".js", ".css")),
         *(p for p in (ROOT / "docs").glob("*.md")),
         *(p for p in (ROOT / "skills").rglob("*.md") if p.is_file()),
@@ -39,10 +41,28 @@ _SECRET_RE = re.compile(r"\bghp_[A-Za-z0-9]{10,}|\bgithub_pat_[A-Za-z0-9_]{10,}|
 
 
 def sibling(name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / (name + ".py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    module = sys.modules.get(name) or sys.modules.get(f"orbit_lib.{name}")
+    if module is not None:
+        sys.modules.setdefault(name, module)
+        return module
+    root = Path(__file__).resolve().parents[1]
+    for path in (root / f"{name}.py", root / "orbit_lib" / f"{name}.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            alias = f"orbit_lib.{name}" if path.parent.name == "orbit_lib" else None
+            if alias:
+                sys.modules.setdefault(alias, module)
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                if alias and sys.modules.get(alias) is module:
+                    sys.modules.pop(alias, None)
+                raise
+            return module
+    raise FileNotFoundError(f"Orbit module not found: {name}")
 
 
 orbit_runtimes = sibling("orbit_runtimes")

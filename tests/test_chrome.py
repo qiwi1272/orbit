@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-import orbit_chrome as browser
+from orbit_lib import orbit_chrome as browser
 
 
 class ProfileTests(unittest.TestCase):

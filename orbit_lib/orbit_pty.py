@@ -7,7 +7,7 @@ output sequence numbers means a slow client should replay a fresh snapshot.
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import fcntl
 import importlib.util
 import inspect
@@ -24,11 +24,28 @@ import weakref
 
 
 def sibling(name):
-    path = Path(__file__).resolve().with_name(name + ".py")
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    module = sys.modules.get(name) or sys.modules.get(f"orbit_lib.{name}")
+    if module is not None:
+        sys.modules.setdefault(name, module)
+        return module
+    here = Path(__file__).resolve().parent
+    for path in (here / f"{name}.py", here.parent / f"{name}.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            alias = f"orbit_lib.{name}" if path.parent.name == "orbit_lib" else None
+            if alias:
+                sys.modules.setdefault(alias, module)
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                if alias and sys.modules.get(alias) is module:
+                    sys.modules.pop(alias, None)
+                raise
+            return module
+    raise FileNotFoundError(f"Orbit module not found: {name}")
 
 
 harnesses = sibling("orbit_harnesses")
@@ -389,25 +406,29 @@ class ProcessSession:
                 self._writable.set_result(None)
             self._writable = None
 
+    async def _write_raw(self, data: bytes) -> None:
+        """Write one chunk while the caller holds the session's write lock."""
+        self._check_running()
+        if self.input_fd is None:
+            raise RuntimeError("One-shot session has no input stream.")
+        view = memoryview(data)
+        while view:
+            try:
+                view = view[os.write(self.input_fd, view):]
+            except BlockingIOError:
+                self._writable = self.loop.create_future()
+                self.loop.add_writer(self.input_fd, self._wake_writer)
+                try:
+                    await self._writable
+                finally:
+                    self._wake_writer()
+                self._check_running()
+            except OSError as exc:
+                raise RuntimeError("Session input closed.") from exc
+
     async def write(self, data: bytes) -> None:
         async with self._write_lock:
-            self._check_running()
-            if self.input_fd is None:
-                raise RuntimeError("One-shot session has no input stream.")
-            view = memoryview(data)
-            while view:
-                try:
-                    view = view[os.write(self.input_fd, view):]
-                except BlockingIOError:
-                    self._writable = self.loop.create_future()
-                    self.loop.add_writer(self.input_fd, self._wake_writer)
-                    try:
-                        await self._writable
-                    finally:
-                        self._wake_writer()
-                    self._check_running()
-                except OSError as exc:
-                    raise RuntimeError("Session input closed.") from exc
+            await self._write_raw(data)
 
     def resize(self, cols, rows):
         self._check_running()
@@ -506,6 +527,37 @@ except OSError as exc:
 
 
 class PtySession(ProcessSession):
+    async def write_all(
+        self, writes, *, per_write_timeout: float | None = 10.0,
+        sleep=asyncio.sleep, paste_closer: bytes = b"",
+    ) -> int:
+        """Keep keystrokes out of a paste, including the delays before Enter."""
+        total = 0
+        wrote_any = closer_sent = False
+        async with self._write_lock:
+            try:
+                for chunk, delay in writes:
+                    if per_write_timeout is None:
+                        await self._write_raw(chunk)
+                    else:
+                        try:
+                            await asyncio.wait_for(self._write_raw(chunk), per_write_timeout)
+                        except asyncio.TimeoutError:
+                            raise RuntimeError("Session input timed out.") from None
+                    total += len(chunk)
+                    wrote_any = True
+                    if paste_closer and paste_closer in chunk:
+                        closer_sent = True
+                    if delay > 0:
+                        await sleep(delay)
+            except BaseException:
+                if paste_closer and wrote_any and not closer_sent:
+                    # Finish cleanup under the lock and preserve the original failure.
+                    with suppress(Exception, asyncio.CancelledError):
+                        await asyncio.wait_for(self._write_raw(paste_closer), 1.0)
+                raise
+        return total
+
     async def launch(self, argv, cwd, env):
         with ExitStack() as startup:
             with ExitStack() as child:
@@ -613,6 +665,14 @@ class SessionBackend:
 
 class PtySessionBackend(SessionBackend):
     session_class = PtySession
+
+    async def write_all(
+        self, session_id: int, writes, *, per_write_timeout: float | None = 10.0,
+        sleep=asyncio.sleep, paste_closer: bytes = b"",
+    ) -> int:
+        return await self._session(session_id).write_all(
+            writes, per_write_timeout=per_write_timeout, sleep=sleep, paste_closer=paste_closer,
+        )
 
 
 class PtyManager(PtySessionBackend):

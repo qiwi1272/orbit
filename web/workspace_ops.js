@@ -1,3 +1,6 @@
+const MAX_CONCURRENCY = 32;
+const MAX_BATCH_TASKS = 64;
+
 function badge(node, text, tone = "muted") {
   return node("span", "ops-badge ops-" + tone, text);
 }
@@ -120,16 +123,55 @@ function resultCard(node, index, result) {
   return card;
 }
 
+async function loadBatchCapacity(request, concurrency, hint, {isBusy} = {}) {
+  let headroom, summary;
+  function updateHint() {
+    if (headroom == null) return;
+    const edited = concurrency.value.trim() !== "";
+    const over = edited && Number(concurrency.value) > headroom;
+    hint.className = over ? "batch-capacity ops-warn" : "batch-capacity";
+    hint.textContent = over ? summary + " · Limit exceeds headroom" : summary;
+  }
+  concurrency.oninput = () => {
+    if (!isBusy?.()) updateHint();
+  };
+
+  let data;
+  try {
+    data = await request("/api/shared-servers");
+  } catch {
+    return;
+  }
+  const {headroom_workers, mode, mem_available_mb} = data?.capacity ?? {};
+  if (!Number.isInteger(headroom_workers) || headroom_workers < 0) return;
+  headroom = headroom_workers;
+  const details = [];
+  if (typeof mode === "string" && mode) details.push(mode);
+  if (Number.isFinite(mem_available_mb) && mem_available_mb >= 0) {
+    details.push(`${(mem_available_mb / 1024).toFixed(1)} GiB avail`);
+  }
+  summary = `Host headroom: ${count(headroom, "worker")}`;
+  if (details.length) summary += ` (${details.join(" · ")})`;
+  // Keep Auto empty so the daemon chooses the limit at submission time.
+  const suggested = Math.max(1, Math.min(16, headroom));
+  concurrency.placeholder = "Auto (" + suggested + ")";
+  updateHint();
+}
+
 export function createBatchModal({request, node, icon, button, group, writable, onComplete}) {
   const element = node("form", "batch-modal");
   const list = node("div", "batch-tasks");
   const actions = node("div", "ops-row");
   const add = button("Add task", () => {
-    if (writable() && !busy && rows.length < 12) addRow();
+    if (writable() && !busy && rows.length < MAX_BATCH_TASKS) addRow();
   }, "", "plus");
   const taskCount = node("small");
   const concurrency = node("input");
-  Object.assign(concurrency, {type: "number", name: "max_concurrency", min: 1, max: 4, value: "3", required: true});
+  Object.assign(concurrency, {type: "number", name: "max_concurrency", min: 1, max: MAX_CONCURRENCY,
+    value: "", placeholder: "Auto", required: false});
+  concurrency.style.minWidth = "8rem"; // Fit "Auto (16)" alongside the number controls.
+  const capacity = node("small", "batch-capacity");
+  capacity.setAttribute("role", "status");
   const post = node("input");
   Object.assign(post, {type: "checkbox", name: "post_board", checked: true});
   const submit = node("button", "primary", "Run batch");
@@ -140,13 +182,13 @@ export function createBatchModal({request, node, icon, button, group, writable, 
   let busy = false;
   actions.append(add, taskCount, field(node, "Max concurrency", concurrency, "batch-limit"),
     field(node, "Post to board", post, "batch-post"), submit);
-  element.append(list, actions, info, results);
+  element.append(list, actions, capacity, info, results);
 
   function update() {
     const locked = busy || !writable();
-    add.disabled = locked || rows.length >= 12;
+    add.disabled = locked || rows.length >= MAX_BATCH_TASKS;
     concurrency.disabled = post.disabled = submit.disabled = locked;
-    taskCount.textContent = `${rows.length} / 12`;
+    taskCount.textContent = `${rows.length} / ${MAX_BATCH_TASKS}`;
     rows.forEach(({element, legend, remove}, index) => {
       element.disabled = locked;
       legend.textContent = "Task " + (index + 1);
@@ -170,12 +212,17 @@ export function createBatchModal({request, node, icon, button, group, writable, 
   element.onsubmit = async event => {
     event.preventDefault();
     if (busy || !writable()) return;
-    const limit = Number(concurrency.value);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 4) {
-      info.textContent = "Choose a concurrency limit from 1 to 4.";
-      return;
-    }
+    const raw = concurrency.value.trim();
     const tasks = rows.map(row => row.read());
+    const payload = {tasks, post_board: post.checked};
+    if (raw !== "") {
+      const limit = Number(raw);
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CONCURRENCY) {
+        info.textContent = `Choose a concurrency limit from 1 to ${MAX_CONCURRENCY}.`;
+        return;
+      }
+      payload.max_concurrency = limit;
+    }
     const empty = tasks.findIndex(task => !task.prompt.trim());
     if (empty !== -1) {
       info.textContent = `Enter a prompt for task ${empty + 1}.`;
@@ -187,15 +234,18 @@ export function createBatchModal({request, node, icon, button, group, writable, 
     results.replaceChildren(...tasks.map((_, index) => resultCard(node, index)));
     let data;
     try {
-      data = await request(`/api/groups/${group.id}/batch`, {
-        tasks, max_concurrency: limit, post_board: post.checked
-      });
+      data = await request(`/api/groups/${group.id}/batch`, payload);
       results.replaceChildren(...data.results.map((result, index) => resultCard(node, index, result)));
       const done = data.results.filter(result => result.state === "done").length;
       info.textContent = `Batch complete · ${done} of ${tasks.length} succeeded`;
-    } catch {
+    } catch (err) {
       results.replaceChildren();
-      info.textContent = "Batch results unavailable. Check group activity before retrying.";
+      if (err && typeof err.message === "string" && err.message.trim()) {
+        const detail = err.message.replace(/\s+/g, " ").trim().slice(0, 140);
+        info.textContent = "Batch failed: " + detail + " · Check group activity before retrying.";
+      } else {
+        info.textContent = "Batch results unavailable. Check group activity before retrying.";
+      }
       return;
     } finally {
       busy = false;
@@ -204,6 +254,7 @@ export function createBatchModal({request, node, icon, button, group, writable, 
     onComplete?.(data);
   };
   addRow();
+  loadBatchCapacity(request, concurrency, capacity, {isBusy: () => busy});
   return {element};
 }
 

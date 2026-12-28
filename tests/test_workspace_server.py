@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -21,10 +22,28 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def sibling(name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / (name + ".py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    module = sys.modules.get(name) or sys.modules.get(f"orbit_lib.{name}")
+    if module is not None:
+        sys.modules.setdefault(name, module)
+        return module
+    root = Path(__file__).resolve().parents[1]
+    for path in (root / f"{name}.py", root / "orbit_lib" / f"{name}.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            alias = f"orbit_lib.{name}" if path.parent.name == "orbit_lib" else None
+            if alias:
+                sys.modules.setdefault(alias, module)
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                if alias and sys.modules.get(alias) is module:
+                    sys.modules.pop(alias, None)
+                raise
+            return module
+    raise FileNotFoundError(f"Orbit module not found: {name}")
 
 
 workspace = sibling("orbit_workspace")
@@ -68,10 +87,16 @@ class WorkspaceHelpers(unittest.TestCase):
 
     def test_isolated_workspace_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for module in ("workspace", "remotes", "forgejo", "hub", "lan_viewer", "ws"):
-                shutil.copy(ROOT / f"orbit_{module}.py", tmp)
+            dst = Path(tmp)
+            for module in ("workspace", "hub"):
+                shutil.copy(ROOT / f"orbit_{module}.py", dst)
+            lib = dst / "orbit_lib"
+            lib.mkdir()
+            (lib / "__init__.py").write_bytes(b"")
+            for module in ("remotes", "forgejo", "lan_viewer", "ws"):
+                shutil.copy(ROOT / "orbit_lib" / f"orbit_{module}.py", lib)
             proc = subprocess.run([sys.executable, "-I", "-B", "orbit_workspace.py", "--help"],
-                                  cwd=tmp, capture_output=True, text=True, timeout=10, check=True)
+                                  cwd=dst, capture_output=True, text=True, timeout=10, check=True)
             for flag in ("--host", "--port", "--local-daemon", "--remotes", "--web-root"):
                 self.assertIn(flag, proc.stdout)
 
@@ -103,6 +128,12 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if self.path == "/api/redirect":
             self.send_response(302)
             self.send_header("Location", "/api/sessions/1")
+        elif self.path == "/api/groups/1/batch":
+            time.sleep(self.server.batch_delay)
+            self.send_response(200)
+        elif self.path == "/api/groups/1/slow":
+            time.sleep(self.server.batch_delay)
+            self.send_response(200)
         elif self.path == "/api/auth/logout":
             self.send_response(204)
             self.send_header("Set-Cookie", "first=; Max-Age=0; Path=/; HttpOnly")
@@ -131,6 +162,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         server.disconnected = threading.Event()
         server.daemon_id = daemon_id
         server.health_status = 200
+        server.batch_delay = 0.0
         server.url = f"http://127.0.0.1:{server.server_port}"
         thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
         thread.start()
@@ -205,7 +237,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         fetch.side_effect = lambda url, timeout: (
             503 if url == urls["offline"] + "/api/health" else 200, '{"daemon_id":"probe-id"}')
         config = await self.request("/workspace/config")
-        self.assertEqual(config["version"], "0.15.0")
+        self.assertEqual(config["version"], "0.15.1")
         fetch.assert_not_called()
         hosts = await self.request("/workspace/hosts")
         self.assertCountEqual([call.args[0] for call in fetch.call_args_list],
@@ -315,6 +347,14 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         await self.request("/d/dev/api/sessions/1", 404)
         self.assertFalse(self.local.requests)
         self.assertFalse(self.dev.requests)
+
+    async def test_batch_uses_long_timeout(self):
+        await self.start(long_timeout=2.0)
+        self.server.timeout = 0.15
+        self.dev.batch_delay = 0.35
+        batch = await self.request("/d/dev/api/groups/1/batch", 200, method="POST", body=b"{}")
+        self.assertEqual(batch["daemon_id"], self.dev.daemon_id)
+        await self.request("/d/dev/api/groups/1/slow", 502, method="POST", body=b"{}")
 
     async def test_proxy_does_not_follow_redirect(self):
         await self.start()

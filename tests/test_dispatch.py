@@ -3,17 +3,35 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import sys
 from pathlib import Path
 import unittest
 from unittest.mock import AsyncMock
 
 
 def sibling(name):
-    path = Path(__file__).resolve().parents[1] / (name + ".py")
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    module = sys.modules.get(name) or sys.modules.get(f"orbit_lib.{name}")
+    if module is not None:
+        sys.modules.setdefault(name, module)
+        return module
+    root = Path(__file__).resolve().parents[1]
+    for path in (root / f"{name}.py", root / "orbit_lib" / f"{name}.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            alias = f"orbit_lib.{name}" if path.parent.name == "orbit_lib" else None
+            if alias:
+                sys.modules.setdefault(alias, module)
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                if alias and sys.modules.get(alias) is module:
+                    sys.modules.pop(alias, None)
+                raise
+            return module
+    raise FileNotFoundError(f"Orbit module not found: {name}")
 
 
 dispatch = sibling("orbit_dispatch")
@@ -46,6 +64,44 @@ class WritePlanTests(unittest.TestCase):
                     self.assertEqual(plan, [(b"go", expected), (b"\r", 0.0)])
                     self.assertIsInstance(plan[0][1], float)
 
+    def test_codex_delay_scales_with_encoded_bytes(self):
+        delay = dispatch.codex_submit_delay
+        self.assertEqual(delay(512), 0.5)
+        self.assertGreater(delay(513), 0.5)
+        self.assertLess(delay(513), delay(1024))
+        self.assertLess(delay(1024), delay(4096))
+        self.assertLess(delay(4096), 1.5)
+        self.assertEqual(delay(16384), 1.5)
+        for text, expected in (("é" * 256, 0.5), ("é" * 257, delay(514))):
+            plan = dispatch.plan_pty_writes(text, harness="codex")
+            self.assertEqual(plan, [(text.encode(), expected), (b"\r", 0.0)])
+
+    def test_codex_delay_scales_with_line_count(self):
+        delay = dispatch.codex_submit_delay
+        self.assertGreater(delay(100, 2), 0.5)
+        self.assertLess(delay(100, 2), delay(100, 10))
+        self.assertLess(delay(100, 10), 1.5)
+        self.assertEqual(delay(100, 100), 1.5)
+        plan = dispatch.plan_pty_writes("é" * 256 + "\r\nb", harness="codex",
+                                        bracketed_paste=True)
+        body = b"\x1b[200~" + "é".encode() * 256 + b"\nb\x1b[201~"
+        self.assertEqual(plan, [(body, delay(len(body), 2)), (b"\r", 0.0)])
+
+    def test_codex_chunk_pacing_only_with_default_delay(self):
+        text = "a" * (2 * dispatch.MAX_WRITE_CHUNK_BYTES) + "\nend"
+        for harness, override, expected in (
+            ("codex", None, [0.02, 0.02, 1.5, 0.0]),
+            ("codex", 0, [0.0, 0.0, 0.0, 0.0]),
+            ("codex", 0.37, [0.0, 0.0, 0.37, 0.0]),
+            ("codex", 5, [0.0, 0.0, 5.0, 0.0]),
+            ("agy", None, [0.0, 0.0, 0.08, 0.0]),
+        ):
+            with self.subTest(harness=harness, override=override):
+                plan = dispatch.plan_pty_writes(text, harness=harness, submit_delay=override)
+                self.assertEqual([delay for _, delay in plan], expected)
+                self.assertEqual(b"".join(chunk for chunk, _ in plan), text.encode() + b"\r")
+                self.assertEqual(plan[-1], (b"\r", 0.0))
+
     def test_multiline_normalizes_crlf_before_optional_wrapping(self):
         for harness in ("codex", "agy"):
             for paste in (True, False):
@@ -54,6 +110,16 @@ class WritePlanTests(unittest.TestCase):
                                                     bracketed_paste=paste, submit_delay=0.2)
                     body = b"\x1b[200~a\nb\rc\x1b[201~" if paste else b"a\nb\rc"
                     self.assertEqual(plan, [(body, 0.2), (b"\r", 0.0)])
+
+    def test_paste_closer_is_not_split_across_chunks(self):
+        limit = dispatch.MAX_WRITE_CHUNK_BYTES
+        for tail in range(1, 6):
+            text = "a" * (limit - 13 + tail) + "\n"
+            plan = dispatch.plan_pty_writes(text, harness="codex", bracketed_paste=True)
+            self.assertTrue(plan[-2][0].endswith(b"\x1b[201~"))
+            self.assertTrue(all(len(chunk) <= limit for chunk, _ in plan))
+            self.assertEqual(b"".join(chunk for chunk, _ in plan),
+                             b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
 
     def test_utf8_boundaries_and_final_body_delay(self):
         limit = dispatch.MAX_WRITE_CHUNK_BYTES
@@ -93,13 +159,35 @@ class WritePlanTests(unittest.TestCase):
 
 class SendInputTests(unittest.IsolatedAsyncioTestCase):
     async def test_structured_writes_raw_text_once_or_nothing(self):
-        writer, sleep = AsyncMock(), AsyncMock()
+        writer, sleep, atomic = AsyncMock(), AsyncMock(), AsyncMock()
         text = "α\r\nβ"
         count = await dispatch.send_pty_input(writer, 9, text, mode="structured", harness="codex",
-                                              bracketed_paste=True, sleep=sleep)
+                                              bracketed_paste=True, sleep=sleep, atomic_writer=atomic)
         self.assertEqual(count, len(text.encode()))
         self.assertEqual(await dispatch.send_pty_input(writer, 9, "", mode="structured"), 0)
         writer.assert_awaited_once_with(9, text.encode())
+        sleep.assert_not_awaited()
+        atomic.assert_not_awaited()
+
+    async def test_atomic_writer_receives_plan_and_only_active_paste_closer(self):
+        writer, sleep = AsyncMock(), AsyncMock()
+        for harness, text, submit, paste, closer in (
+            ("codex", "a\r\nb", True, True, b"\x1b[201~"),
+            ("agy", "a\nb", True, True, b"\x1b[201~"),
+            ("codex", "a\nb", True, False, b""),
+            ("codex", "a\nb", False, True, b""),
+            ("shell", "a\nb", True, True, b""),
+            ("agy", "go", True, True, b""),
+        ):
+            with self.subTest(harness=harness, text=text, submit=submit, paste=paste):
+                options = dict(harness=harness, submit=submit, bracketed_paste=paste)
+                atomic = AsyncMock(return_value=42)
+                count = await dispatch.send_pty_input(writer, 7, text, sleep=sleep,
+                                                      atomic_writer=atomic, **options)
+                self.assertEqual(count, 42)
+                plan = dispatch.plan_pty_writes(text, **options)
+                atomic.assert_awaited_once_with(7, plan, sleep=sleep, paste_closer=closer)
+        writer.assert_not_awaited()
         sleep.assert_not_awaited()
 
     async def test_invalid_send_never_writes(self):
@@ -138,22 +226,43 @@ class SendInputTests(unittest.IsolatedAsyncioTestCase):
         writer.assert_awaited_once_with(7, b"go")
         sleep.assert_not_awaited()
 
-    async def test_cancel_during_delay_does_not_submit(self):
-        writer = AsyncMock()
+    async def test_cancel_during_delay_closes_only_open_pastes_and_never_submits(self):
+        limit = dispatch.MAX_WRITE_CHUNK_BYTES
+        chunks = []
         sleeping = asyncio.Event()
+
+        async def writer(sid, chunk):
+            self.assertEqual(sid, 7)
+            chunks.append(chunk)
 
         async def sleep(delay):
             sleeping.set()
             await asyncio.Event().wait()
 
-        task = asyncio.create_task(
-            dispatch.send_pty_input(writer, 7, "go", harness="codex", sleep=sleep)
-        )
-        await asyncio.wait_for(sleeping.wait(), 2)
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
-        writer.assert_awaited_once_with(7, b"go")
+        for text, expected in (
+            ("go", [b"go"]),
+            ("a\nb", [b"\x1b[200~a\nb\x1b[201~"]),
+            ("a" * limit + "\nb", [b"\x1b[200~" + b"a" * (limit - 6), b"\x1b[201~"]),
+        ):
+            with self.subTest(size=len(text)):
+                sleeping.clear()
+                chunks.clear()
+                task = asyncio.create_task(dispatch.send_pty_input(
+                    writer, 7, text, harness="codex", bracketed_paste=True, sleep=sleep,
+                ))
+                await asyncio.wait_for(sleeping.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertEqual(chunks, expected)
+
+    async def test_failed_paste_cleanup_preserves_original_error(self):
+        writer = AsyncMock(side_effect=[None, RuntimeError("write failed"), BrokenPipeError()])
+        text = "a" * dispatch.MAX_WRITE_CHUNK_BYTES + "\nb"
+        with self.assertRaisesRegex(RuntimeError, "write failed"):
+            await dispatch.send_pty_input(writer, 7, text, harness="agy", bracketed_paste=True)
+        self.assertEqual(writer.await_count, 3)
+        self.assertEqual(writer.await_args.args, (7, b"\x1b[201~"))
 
     async def test_live_shell_roundtrip(self):
         backend = orbit_pty.PtySessionBackend()

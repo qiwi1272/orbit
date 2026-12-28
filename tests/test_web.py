@@ -55,6 +55,31 @@ class WebTests(unittest.TestCase):
         source = (WEB / "app.js").read_text(encoding="utf-8")
         self.assertNotRegex(source, r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write(?:ln)?)\b")
 
+    def test_dynamic_grid(self):
+        html = (WEB / "index.html").read_text(encoding="utf-8")
+        js = (WEB / "app.js").read_text(encoding="utf-8")
+        css = (WEB / "app.css").read_text(encoding="utf-8")
+        self.assertIn('data-view="grid" aria-label="Grid" title="Grid"', html)
+        self.assertIn('<use href="#grid"/></svg><span>Grid</span>', html)
+        self.assertNotIn("2×2 Grid", html + js)
+        self.assertIn("const MAX_GRID_PANES = 16;", js)
+        self.assertIn(".slice(0, MAX_GRID_PANES)", js)
+        self.assertNotIn(".slice(0, 4)", js)
+        self.assertIn('stage.style.setProperty("--grid-cols", String(cols))', js)
+        self.assertIn("stage.dataset.panes = String(visible.length)", js)
+        self.assertIn('visible.length ? `Grid (${visible.length})` : "Grid"', js)
+        self.assertIn("grid-template-columns: repeat(var(--grid-cols, 2), minmax(0, 1fr))", css)
+        self.assertRegex(css, r"#stage\.grid:has\(> \.pane:nth-child\(5\)\)\s*\{"
+                              r"[^}]*grid-auto-rows: minmax\(210px, 1fr\);[^}]*overflow-y: auto")
+
+    def test_split_worker_columns(self):
+        css = (WEB / "app.css").read_text(encoding="utf-8")
+        for workers, columns in ((3, 2), (7, 3), (13, 4)):
+            with self.subTest(workers=workers):
+                selector = f".workers:has(.pane:nth-child({workers}))"
+                rule = f"grid-template-columns: repeat({columns}, minmax(0, 1fr))"
+                self.assertRegex(css, re.escape(selector) + r"\s*\{[^}]*" + re.escape(rule))
+
     def test_routes_match_daemon_contract(self):
         contract = (ROOT / "docs/orbitd-contract.md").read_text(encoding="utf-8")
         allowed = set(re.findall(r"`(?:GET|POST|PATCH|DELETE|WS) (/(?:api|ws)/[^` ]+)`", contract))
@@ -78,14 +103,45 @@ class WebTests(unittest.TestCase):
         self.assertIn(".term-host", css)
         self.assertIn('node("div", "term-host")', js)
         self.assertIn("try { terminal.fit(); } catch {}", js)
-        self.assertIn("prepareInitialReplay", js)
-        self.assertIn("AGY_RECOVER", js)
-        self.assertIn("CODEX_RECOVER", js)
-        self.assertIn("CLEAR_HOME_J", js)
-        self.assertIn("autoRepaintPending", js)
+        self.assertIn("prepareInitialReplay(bytes, s.harness)", js)
+        self.assertIn("if (replay.autoRepaint) autoRepaintPending = true", js)
         match = re.search(r"scrollback:\s*(\d+)", js)
         self.assertIsNotNone(match)
         self.assertGreaterEqual(int(match.group(1)), 10000)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is unavailable")
+    def test_initial_replay_preserves_inline_scrollback(self):
+        js = (WEB / "app.js").read_text(encoding="utf-8")
+        start = js.index("const ALT_ENTERS =")
+        helpers = js[start:js.index("function mount(", start)]
+        script = """
+            import assert from "node:assert/strict";
+            const encoder = new TextEncoder();
+        """ + helpers + r"""
+            for (const harness of ["agy", "codex"]) {
+              for (const length of [16384, 240000, 262144]) {
+                const suffix = "\x1b[2Jnew frame\x1b[1;1H\x1b[Jlast frame";
+                const bytes = encoder.encode("x".repeat(length - suffix.length) + suffix);
+                const {chunks, autoRepaint} = prepareInitialReplay(bytes.slice(), harness);
+                assert.equal(chunks.length, 1);
+                assert.equal(chunks[0].length, length);
+                assert.deepEqual(chunks[0], bytes);
+                assert.doesNotMatch(new TextDecoder().decode(chunks[0]), /\x1b\[\?(1049|1000|1002|1003)h/);
+                assert.equal(autoRepaint, false);
+              }
+              for (const mode of [1049, 1047, 47]) {
+                const bytes = encoder.encode("history\x1b[?" + mode + "h\x1b[2Jscreen");
+                assert.deepEqual(prepareInitialReplay(bytes.slice(), harness), {chunks: [bytes], autoRepaint: true});
+                assert.deepEqual(prepareInitialReplay(bytes.slice(), "shell"), {chunks: [bytes], autoRepaint: false});
+              }
+              const intact = encoder.encode("😊 history");
+              const partial = Uint8Array.of(0x9f, 0x98, 0x80, ...intact);
+              assert.deepEqual(prepareInitialReplay(partial, harness), {chunks: [intact], autoRepaint: false});
+            }
+        """
+        result = subprocess.run(["node", "--input-type=module"], cwd=ROOT, input=script,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_incremental_reconciliation_and_manage_modal(self):
         css = (WEB / "app.css").read_text(encoding="utf-8")

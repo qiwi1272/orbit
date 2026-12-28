@@ -6,6 +6,7 @@ import asyncio
 import gc
 from http.client import HTTPConnection
 import importlib.util
+import sys
 import json
 from pathlib import Path
 import tempfile
@@ -16,11 +17,28 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def sibling(name):
-    path = ROOT / (name + ".py")
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    module = sys.modules.get(name) or sys.modules.get(f"orbit_lib.{name}")
+    if module is not None:
+        sys.modules.setdefault(name, module)
+        return module
+    root = Path(__file__).resolve().parents[1]
+    for path in (root / f"{name}.py", root / "orbit_lib" / f"{name}.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            alias = f"orbit_lib.{name}" if path.parent.name == "orbit_lib" else None
+            if alias:
+                sys.modules.setdefault(alias, module)
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                if alias and sys.modules.get(alias) is module:
+                    sys.modules.pop(alias, None)
+                raise
+            return module
+    raise FileNotFoundError(f"Orbit module not found: {name}")
 
 
 orbitd = sibling("orbitd")
@@ -71,8 +89,9 @@ def python_violations(tree):
 
 class SourceInvariants(unittest.TestCase):
     def test_python_entry_points(self):
-        files = sorted(ROOT.glob("orbit*.py"))
+        files = sorted([*ROOT.glob("orbit*.py"), *(ROOT / "orbit_lib").glob("*.py")])
         self.assertIn(ROOT / "orbitd.py", files)
+        self.assertIn(ROOT / "orbit_lib/orbit_db.py", files)
         for path in files:
             with self.subTest(module=path.name):
                 tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.name)

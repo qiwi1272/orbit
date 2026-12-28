@@ -171,7 +171,7 @@ class BoardToolsBehavior(unittest.TestCase):
             result = {configured: true, reachable: false, base_url: "viewer", hosts: [], venues: [], error: "Timeout"};
             await reload.click();
             assert.deepEqual(calls, [["/api/lan-viewer/summary"], ["/api/lan-viewer/summary?refresh=1"]]);
-            for (const value of ["Unreachable", "Timeout", "UFW", "10.0.0.0/24 -> 8080/tcp"])
+            for (const value of ["Unreachable", "Timeout", "UFW", "LAN -> 8080/tcp"])
               assert.ok(text(element).includes(value), value);
             assert.ok(!text(element).includes("spot"));
             result = {configured: true, reachable: false, base_url: "http://127.0.0.1:8080", hosts: [], venues: [], error: "Down"};

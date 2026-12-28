@@ -19,12 +19,18 @@ import orbit_runtimes as runtimes
 ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINTS = {"daemon": "orbitd.py", "workspace": "orbit_workspace.py",
                "hub": "orbit_hub.py", "accounts": "orbit.py"}
-MODULES = {
+ROOT_FILES = {
+    "daemon": ("orbitd.py", "orbit_hub.py", "orbit_ctl.py"),
+    "workspace": ("orbit_workspace.py", "orbit_hub.py"),
+    "hub": ("orbit_hub.py",),
+    "accounts": ("orbit.py", "orbit_status.py", "orbit_title.py", "orbit_notify.py"),
+}
+LIB_MODULES = {
     "daemon": ("db auth ws pty exec harnesses groups dispatch worktrees batch recovery search "
-               "portable remotes shared hub forgejo lan_viewer waves doctor ctl agent_kit"),
-    "workspace": "remotes forgejo hub lan_viewer ws",
+               "portable remotes shared forgejo lan_viewer waves doctor agent_kit"),
+    "workspace": "remotes forgejo lan_viewer ws",
     "hub": "forgejo lan_viewer remotes",
-    "accounts": "db checkin chrome launch status title notify",
+    "accounts": "db checkin chrome launch",
 }
 WEB = {"web/index.html": b"<title>Orbit</title>", "web/vendor/dist/app.js": b"// asset\n",
        "web/icons/mark.bin": bytes(range(256))}
@@ -35,7 +41,11 @@ MANIFEST = "runtime-manifest.json"
 
 
 def python_files(name):
-    return (ENTRYPOINTS[name], *(f"orbit_{mod}.py" for mod in MODULES[name].split()))
+    return (
+        *ROOT_FILES[name],
+        "orbit_lib/__init__.py",
+        *(f"orbit_lib/orbit_{mod}.py" for mod in LIB_MODULES[name].split()),
+    )
 
 
 class DescriptorTests(unittest.TestCase):
@@ -77,7 +87,9 @@ class Fixture(unittest.TestCase):
         self.dest = self.base / "bundles" / "target"
         for name in ENTRYPOINTS:
             for filename in python_files(name):
-                (self.root / filename).write_text(
+                file = self.root / filename
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(
                     f'# {filename}\nraise AssertionError("Do not import fixtures")\n', encoding="utf-8")
         self.write_assets(WEB)
         (self.root / "web/.cache").mkdir()
@@ -126,13 +138,13 @@ class BoundaryTests(Fixture):
     def test_missing_unsafe_and_malformed_sources(self):
         for path in python_files("hub"):
             (self.root / path).unlink()
-        (self.root / "orbit_forgejo.py").symlink_to(self.root / "orbit.py")
-        (self.root / "orbit_lan_viewer.py").mkdir()
-        (self.root / "orbit_remotes.py").write_text("def invalid_source_marker(\n")
+        (self.root / "orbit_lib/orbit_forgejo.py").symlink_to(self.root / "orbit.py")
+        (self.root / "orbit_lib/orbit_lan_viewer.py").mkdir()
+        (self.root / "orbit_lib/orbit_remotes.py").write_text("def invalid_source_marker(\n")
         report = runtimes.verify_runtime_boundaries(self.root, runtime="hub")
         self.assertFalse(report["ok"])
-        self.assertEqual([row["file"] for row in report["missing_files"]], list(python_files("hub")[:3]))
-        self.assertEqual(report["violations"][0]["file"], "orbit_remotes.py")
+        self.assertEqual([row["file"] for row in report["missing_files"]], list(python_files("hub")[:4]))
+        self.assertEqual(report["violations"][0]["file"], "orbit_lib/orbit_remotes.py")
         self.assertNotIn("invalid_source_marker", json.dumps(report))
 
     def test_unknown_runtime(self):
@@ -219,14 +231,16 @@ class ExportTests(Fixture):
         os.link(original, self.dest / "orbit_hub.py")
         result = runtimes.export_runtime_bundle("hub", self.dest, root=self.root, include_manifest=False)
         self.assertIsNone(result["manifest_path"])
-        self.assertEqual({p.name for p in self.dest.iterdir()}, set(python_files("hub")))
+        self.assertEqual({p.relative_to(self.dest).as_posix() for p in self.dest.rglob("*") if p.is_file()},
+                         set(python_files("hub")))
         self.assertEqual(original.read_bytes(), b"preserve")
         self.assertEqual((self.dest / "orbit_hub.py").read_bytes(),
                          (self.root / "orbit_hub.py").read_bytes())
         with patch.object(runtimes.os, "replace", side_effect=OSError("failed")), \
                 self.assertRaises(OSError):
             runtimes.export_runtime_bundle("hub", self.dest, root=self.root)
-        self.assertEqual({p.name for p in self.dest.iterdir()}, set(python_files("hub")))
+        self.assertEqual({p.relative_to(self.dest).as_posix() for p in self.dest.rglob("*") if p.is_file()},
+                         set(python_files("hub")))
 
     def test_refuse_source_links_and_missing_modules(self):
         link = self.base / "alias"
@@ -234,7 +248,7 @@ class ExportTests(Fixture):
         with self.assertRaises(PermissionError):
             runtimes.export_runtime_bundle("hub", self.dest, root=link)
         for path, target in (("web/vendor/alias", self.base), ("web/link", self.root / "extra.py"),
-                             ("orbit_workspace.py", self.root / "orbit_db.py")):
+                             ("orbit_workspace.py", self.root / "orbit_lib/orbit_db.py")):
             with self.subTest(path=path):
                 file = self.root / path
                 file.unlink(missing_ok=True)
@@ -263,11 +277,81 @@ class ExportTests(Fixture):
                 with self.assertRaises(PermissionError):
                     runtimes.export_runtime_bundle("daemon", dest, root=self.root)
                 self.assertTrue(link.is_symlink())
-                self.assertFalse((dest / "orbit_db.py").exists())
+                self.assertFalse((dest / "orbit_lib/orbit_db.py").exists())
         with self.assertRaises(PermissionError):
             runtimes.export_runtime_bundle("hub", self.dest / "0/child", root=self.root)
         self.assertEqual(list(outside.iterdir()), [protected])
         self.assertEqual(protected.read_bytes(), b"preserve")
+
+
+class NestedOrbitLibTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.lib = self.root / "orbit_lib"
+        self.lib.mkdir(exist_ok=True)
+        (self.lib / "__init__.py").write_bytes(b"")
+        (self.lib / "orbit_forgejo.py").write_text("x = 1\n", encoding="utf-8")
+        self.nested_spec = {
+            **runtimes.RUNTIME_SPECS,
+            "hub": {
+                **runtimes.RUNTIME_SPECS["hub"],
+                "python_files": ("orbit_hub.py", "orbit_lib/__init__.py", "orbit_lib/orbit_forgejo.py"),
+            },
+        }
+
+    def test_verify_nested_files_and_subpackage_imports(self):
+        with patch.dict(runtimes.RUNTIME_SPECS, self.nested_spec):
+            self.assertEqual(runtimes.verify_runtime_boundaries(self.root, runtime="hub"), {
+                "ok": True, "checked_runtimes": ["hub"], "missing_files": [], "violations": [],
+            })
+            (self.lib / "orbit_forgejo.py").write_text(
+                "import orbit_lib.orbit_ws\n"
+                "from orbit_lib import orbit_ws\n"
+                "from orbit_lib.orbit_ws import x\n"
+                "sibling('orbit_lib.orbit_ws')\n",
+                encoding="utf-8",
+            )
+            report = runtimes.verify_runtime_boundaries(self.root, runtime="hub")
+            self.assertFalse(report["ok"])
+            self.assertEqual(
+                [(v["file"], v["line"], v["import"]) for v in report["violations"]],
+                [("orbit_lib/orbit_forgejo.py", line, "orbit_ws") for line in (1, 2, 3, 4)],
+            )
+
+    def test_refuse_symlinked_orbit_lib_and_export_nested_manifest(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        real_file = outside / "real.py"
+        real_file.write_text("ok = True\n", encoding="utf-8")
+        with patch.dict(runtimes.RUNTIME_SPECS, self.nested_spec):
+            for dest in (self.root / "orbit_lib", self.root / "orbit_lib/bundle"):
+                with self.subTest(dest=dest), self.assertRaises(ValueError):
+                    runtimes.export_runtime_bundle("hub", dest, root=self.root)
+            (self.lib / "orbit_forgejo.py").unlink()
+            (self.lib / "orbit_forgejo.py").symlink_to(real_file)
+            report = runtimes.verify_runtime_boundaries(self.root, runtime="hub")
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["missing_files"], [{"runtime": "hub", "file": "orbit_lib/orbit_forgejo.py"}])
+            with self.assertRaises(PermissionError):
+                runtimes.export_runtime_bundle("hub", self.dest / "file_link", root=self.root)
+            shutil.rmtree(self.lib)
+            self.lib.symlink_to(outside, target_is_directory=True)
+            self.assertFalse(runtimes.verify_runtime_boundaries(self.root, runtime="hub")["ok"])
+            with self.assertRaises(PermissionError):
+                runtimes.export_runtime_bundle("hub", self.dest / "dir_link", root=self.root)
+            self.lib.unlink()
+            self.lib.mkdir()
+            (self.lib / "__init__.py").write_bytes(b"")
+            (self.lib / "orbit_forgejo.py").write_text("x = 2\n", encoding="utf-8")
+            dest = self.dest / "clean"
+            runtimes.export_runtime_bundle("hub", dest, root=self.root)
+            self.assertEqual(stat.S_IMODE((dest / "orbit_lib").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((dest / "orbit_lib/orbit_forgejo.py").stat().st_mode), 0o600)
+            manifest = json.loads((dest / MANIFEST).read_text(encoding="utf-8"))
+            self.assertEqual(
+                manifest["files"]["orbit_lib/orbit_forgejo.py"],
+                hashlib.sha256(b"x = 2\n").hexdigest(),
+            )
 
 
 class SystemdTests(unittest.TestCase):

@@ -284,7 +284,7 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
         gid = orbitd.store.create_group(db, pid, "Wave")["id"]
         return dict(project_id=pid, group_id=gid, role="coordinator", harness="shell")
 
-    @unittest.skipUnless(Path(orbitd.__file__).with_name("orbit_groups.py").is_file(),
+    @unittest.skipUnless((Path(orbitd.__file__).parent / "orbit_lib" / "orbit_groups.py").is_file(),
                          "Real group-service integration requires Worker C")
     async def test_coordinator_dispatch_before_legacy_patch(self):
         await self.start()
@@ -357,7 +357,7 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(other["id"], self.backend.spawns)
         self.assertEqual(len(self.backend.kills), 1)
 
-    @unittest.skipUnless(Path(orbitd.__file__).with_name("orbit_groups.py").is_file(),
+    @unittest.skipUnless((Path(orbitd.__file__).parent / "orbit_lib" / "orbit_groups.py").is_file(),
                          "Real group-service integration requires Worker C")
     async def test_group_dispatch_membership_and_events(self):
         await self.start()
@@ -802,18 +802,24 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
 
         # Controller runs batch; result and health readable by observer.
         batch = await self.request("POST", f"/api/groups/{grp['id']}/batch",
-                                   {"tasks": tasks, "max_concurrency": 2, "post_board": True}, 200, **controller)
+                                   {"tasks": tasks, "max_concurrency": 16, "post_board": True}, 200, **controller)
         self.assertEqual(batch["group_id"], grp["id"])
         self.assertEqual(len(batch["results"]), 1)
         sid = batch["results"][0]["session_id"]
         self.assertEqual(batch["results"][0]["state"], "done")
+
+        # Omitting max_concurrency uses automatic RAM-aware scaling.
+        auto_batch = await self.request("POST", f"/api/groups/{grp['id']}/batch",
+                                        {"tasks": tasks, "post_board": False}, 200, **controller)
+        self.assertEqual(len(auto_batch["results"]), 1)
+        self.assertEqual(auto_batch["results"][0]["state"], "done")
 
         res = await self.request("GET", f"/api/sessions/{sid}/result", Cookie=cookie)
         self.assertEqual(res["summary"], "codex: ok")
 
         health = await self.request("GET", f"/api/groups/{grp['id']}/health", Cookie=cookie)
         self.assertEqual(health["group_id"], grp["id"])
-        self.assertEqual(health["counts"]["total"], 2)
+        self.assertEqual(health["counts"]["total"], 3)
         self.assertEqual(health["handoffs_since_dispatch"], 1)
 
     async def test_wave5_doctor_and_worktree_prune(self):
@@ -1006,6 +1012,82 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
             argv = orbitd.command("codex", "pty", str(self.root), {"profile": "fast"})
         self.assertIn("-p", argv)
         self.assertIn("fast", argv)
+
+    async def test_batch_nonblocking_live_sizing_and_atomic_dispatch(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        captured = {}
+        real_batch = orbitd.sibling("orbit_batch")
+
+        async def fake_run_batch(backend, db, gid, tasks, **kwargs):
+            captured.update(kwargs)
+            cb = kwargs["on_worker_delta"]
+            cb(1)
+            started.set()
+            await release.wait()
+            cb(-1)
+            return [{"index": 0, "state": "done", "exit_code": 0, "summary": "ok"}]
+
+        fake_batch_mod = Mock()
+        fake_batch_mod.MAX_CONCURRENCY = real_batch.MAX_CONCURRENCY
+        fake_batch_mod.run_structured_batch = fake_run_batch
+        fake_shared = Mock()
+        fake_shared.shared_server_summary.side_effect = lambda *, active_workers=0: {
+            "codex": {"running": False, "available": True, "status": "inactive"},
+            "capacity": {"headroom_workers": 3, "active_workers": active_workers, "mode": "embedded"},
+        }
+        exec_backend = Mock()
+        exec_backend.close_all = AsyncMock()
+        pty_backend = Mock()
+        pty_backend.close_all = AsyncMock()
+        pty_backend.write_all = AsyncMock(return_value=16)
+        self.backend = pty_backend
+
+        await self.start(exec_backend=exec_backend, batch=fake_batch_mod, shared=fake_shared)
+        pid = (await self.request("POST", "/api/projects",
+                                  {"name": "p", "root_path": str(self.root)}, 201))["project"]["id"]
+        gid = (await self.request("POST", "/api/groups",
+                                  {"project_id": pid, "name": "g"}, 201))["group"]["id"]
+        self.daemon._watchers[999] = asyncio.create_task(asyncio.sleep(10))
+        self.addCleanup(self.daemon._watchers[999].cancel)
+
+        batch_task = asyncio.create_task(self.request(
+            "POST", f"/api/groups/{gid}/batch",
+            {"tasks": [{"harness": "codex", "prompt": "hi"}]}, 200,
+        ))
+        await asyncio.wait_for(started.wait(), 3)
+        self.assertEqual(self.daemon._active_worker_count(), 2)
+        ev = await self.request("POST", f"/api/groups/{gid}/events",
+                                {"kind": "info", "summary": "concurrent"}, 201)
+        self.assertEqual(ev["event"]["summary"], "concurrent")
+        release.set()
+        res = await asyncio.wait_for(batch_task, 3)
+        self.assertEqual(res["group_id"], gid)
+        self.assertEqual(self.daemon._active_worker_count(), 1)
+        self.assertIsNone(captured["max_concurrency"])
+        self.assertFalse(captured["codex_shared"])
+        self.assertEqual(captured["active_workers"], 1)
+
+        with patch.object(orbitd.harnesses, "resolve_executable", return_value=sys.executable):
+            pty_backend.spawn = AsyncMock(return_value={"pid": 1, "state": "running"})
+            pty_backend.subscribe = lambda sid: self._empty_events()
+            sid = (await self.request("POST", "/api/sessions",
+                                      {"project_id": pid, "group_id": gid,
+                                       "harness": "codex", "role": "worker"}, 201))["session"]["id"]
+        sent = await self.request("POST", f"/api/sessions/{sid}/input",
+                                  {"text": "a\nb", "submit": True}, 200)
+        self.assertEqual(sent["bytes_written"], 16)
+        writes = pty_backend.write_all.call_args.args[1]
+        self.assertTrue(writes[0][0].startswith(b"\x1b[200~"))
+        self.assertIn(b"\x1b[201~", writes[0][0])
+
+        dispatched = await self.request("POST", f"/api/groups/{gid}/dispatch",
+                                        {"target": [sid], "prompt": "a\nb", "submit": True}, 200)
+        self.assertEqual(dispatched["results"][0]["bytes_written"], 16)
+
+    async def _empty_events(self):
+        if False:
+            yield {}
 
     async def test_isolated_cli_and_signals(self):
         for sig in (signal.SIGINT, signal.SIGTERM):

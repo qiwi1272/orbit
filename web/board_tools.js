@@ -136,7 +136,7 @@ export function createLanStatusPanel({request, node, icon, button}) {
         const hint = isLoopback
           ? node("p", "lan-hint", "LAN viewer unreachable. Check the local tunnel or viewer service at ")
           : node("p", "lan-hint", "LAN viewer unreachable. Check the viewer service and UFW rule ");
-        hint.append(node("code", "", isLoopback ? data.base_url : "10.0.0.0/24 -> 8080/tcp"), ".");
+        hint.append(node("code", "", isLoopback ? data.base_url : "LAN -> 8080/tcp"), ".");
         body.append(hint);
       }
       if (data.reachable || data.hosts.length || data.venues.length) {

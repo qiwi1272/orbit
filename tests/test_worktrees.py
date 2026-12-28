@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from orbit_groups import WorktreeManager
-import orbit_worktrees as trees
+from orbit_lib.orbit_groups import WorktreeManager
+from orbit_lib import orbit_worktrees as trees
 
 
 @unittest.skipUnless(shutil.which("git"), "requires local Git")
