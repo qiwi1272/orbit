@@ -128,22 +128,23 @@ main, #workspace, #stage, #projects, .screen, .primary-pane .pane { flex: 1; }
 #connection::before { margin-right: 9px; }
 
 /* Window toolbar */
-#toolbar { padding: 8px 20px; gap: 14px; flex-wrap: wrap; height: auto; min-height: var(--bar); }
-#switch, #lan-status, #forgejo, #account, #views { background: var(--panel); border: 1px solid var(--line); }
+#toolbar { padding: 8px 20px; gap: 12px; flex-wrap: wrap; height: auto; min-height: var(--bar); }
+#switch, #search-all, #ops-hub, #account, #views { background: var(--panel); border: 1px solid var(--line); }
 #switch { color: var(--muted); min-width: 185px; padding-block: 7px; }
-#switch:hover, #lan-status:hover, #forgejo:hover, #account:hover { border-color: #48637a; }
+#switch:hover, #search-all:hover, #ops-hub:hover, #account:hover { border-color: #48637a; }
 #views { display: flex; border-radius: 9px; padding: 3px; gap: 2px; }
 #views button { background: transparent; color: var(--muted); font-size: 12px; padding: 7px 10px; }
 #views button[aria-pressed=true] { background: var(--control); color: var(--mint); }
 #views button:hover { color: var(--text); }
-#lan-status { margin-left: auto; border-radius: 22px; flex-shrink: 1; }
-#forgejo { border-radius: 22px; flex-shrink: 1; }
+#search-all { margin-left: auto; border-radius: 22px; flex-shrink: 1; }
+#ops-hub { border-radius: 22px; flex-shrink: 1; }
 #account { border-radius: 22px; flex-shrink: 1; }
 #account span { max-width: 145px; }
-#lan-status svg, #forgejo svg, #account svg, #account b, #host svg { color: var(--mint); }
+#search-all svg, #ops-hub svg, #account svg, #account b, #host svg { color: var(--mint); }
 #account b { font: 12px var(--mono); }
 #host { background: transparent; padding-inline: 4px; color: var(--muted); max-width: 100%; }
 #host span { overflow: hidden; text-overflow: ellipsis; }
+.host-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 #observer, #notice { padding: 9px 20px; font-size: 13px; overflow-wrap: anywhere; }
 #observer { color: var(--gold); background: #392f21; text-align: center; }
 #notice { justify-content: space-between; background: var(--panel); }
@@ -368,10 +369,8 @@ dialog form button { padding: 11px 16px; }
   #views button { padding-inline: 3px; flex: 1 0 auto; font-size: 11px; gap: 5px; }
   #views svg { width: 15px; height: 15px; }
   #switch { border: none; background: transparent; }
-  #lan-status { padding-inline: 8px; gap: 5px; }
-  #lan-status span { display: none; }
-  #forgejo { padding-inline: 8px; gap: 5px; }
-  #forgejo span { display: none; }
+  #search-all, #ops-hub { padding-inline: 8px; gap: 5px; }
+  #search-all span, #ops-hub span { display: none; }
   #account { padding-inline: 8px; gap: 5px; }
   #account b { font-size: 11px; }
   #host { font-size: 12px; }

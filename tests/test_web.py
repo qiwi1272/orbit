@@ -163,9 +163,9 @@ class WebTests(unittest.TestCase):
     def test_wave2_panels_wired(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
         js = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('href="/static/panels.css"', html)
-        self.assertIn('id="forgejo"', html)
-        self.assertIn('from "/static/panels.js"', js)
+        self.assertIn('id="ops-hub"', html)
+        self.assertIn('/static/panels.css', js)
+        self.assertIn('/static/panels.js', js)
         self.assertIn("createForgejoPanel", js)
         self.assertIn("createWorktreesPanel", js)
         self.assertIn("function openWorktrees(", js)
@@ -174,7 +174,7 @@ class WebTests(unittest.TestCase):
         html = (WEB / "index.html").read_text(encoding="utf-8")
         js = (WEB / "app.js").read_text(encoding="utf-8")
         self.assertIn('href="/static/board_tools.css"', html)
-        self.assertIn('id="lan-status"', html)
+        self.assertIn('id="ops-hub"', html)
         self.assertIn('from "/static/board_tools.js"', js)
         for symbol in ("createBoardFilter", "createPromptHistory", "createLanStatusPanel", "function restartSession("):
             self.assertIn(symbol, js)
@@ -192,7 +192,7 @@ class WebTests(unittest.TestCase):
         html = (WEB / "index.html").read_text(encoding="utf-8")
         js = (WEB / "app.js").read_text(encoding="utf-8")
         self.assertIn('href="/static/workspace_ops.css"', html)
-        self.assertIn('id="doctor"', html)
+        self.assertIn('id="ops-hub"', html)
         self.assertIn('from "/static/workspace_ops.js"', js)
         for symbol in ("createHealthBar", "createBatchModal", "createDoctorModal",
                        "createWorktreePruneBar", "function openBatch("):
@@ -201,9 +201,9 @@ class WebTests(unittest.TestCase):
     def test_wave6_search_ui_and_effort_wired(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
         js = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('href="/static/search_ui.css"', html)
         self.assertIn('id="search-all"', html)
-        self.assertIn('from "/static/search_ui.js"', js)
+        self.assertIn('/static/search_ui.css', js)
+        self.assertIn('/static/search_ui.js', js)
         for symbol in ("createSearchModal", "createLogExportDialog", "createTimelineView",
                        "function openTimeline(", "function openLog(", "function chooseEffort("):
             self.assertIn(symbol, js)
@@ -211,18 +211,18 @@ class WebTests(unittest.TestCase):
     def test_wave7_portable_and_remotes_wired(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
         js = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('href="/static/portable_ui.css"', html)
-        self.assertIn('id="portable"', html)
-        self.assertIn('from "/static/portable_ui.js"', js)
+        self.assertIn('id="ops-hub"', html)
+        self.assertIn('/static/portable_ui.css', js)
+        self.assertIn('/static/portable_ui.js', js)
         for symbol in ("createPortableModal", "createRemotesPanel", "shared background server"):
             self.assertIn(symbol, js)
 
     def test_wave8_fleet_and_shared_servers_wired(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
         js = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('href="/static/fleet_ui.css"', html)
-        self.assertIn('id="fleet"', html)
-        self.assertIn('from "/static/fleet_ui.js"', js)
+        self.assertIn('id="ops-hub"', html)
+        self.assertIn('/static/fleet_ui.css', js)
+        self.assertIn('/static/fleet_ui.js', js)
         for symbol in ("createSharedServerPanel", "createFleetPanel", "createCodexProfileSelect",
                        "chooseCodexProfile", "loadCodexProfiles"):
             self.assertIn(symbol, js)
@@ -240,14 +240,39 @@ class WebTests(unittest.TestCase):
     def test_wave14_settings_git_remotes_and_files_wired(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
         js = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('href="/static/settings_ui.css"', html)
-        self.assertIn('href="/static/files_ui.css"', html)
-        self.assertIn('from "/static/settings_ui.js"', js)
-        self.assertIn('from "/static/files_ui.js"', js)
+        self.assertIn('href="/static/ops_hub.css"', html)
+        self.assertIn('/static/settings_ui.css', js)
+        self.assertIn('/static/files_ui.css', js)
+        self.assertIn('/static/settings_ui.js', js)
+        self.assertIn('/static/files_ui.js', js)
         for symbol in ("createSettingsPanel", "createFilesPanel", "createGitRemotesPanel",
-                       "function openFiles(", "function openGitRemotes(", "Settings & Remotes",
-                       "onOpenFiles"):
+                       "function openFiles(", "function openGitRemotes(", "function openRepo(",
+                       "function openOpsHub(", "Settings & Remotes", "onOpenFiles",
+                       "Revoke all browser sessions", "/api/auth/revoke-all"):
             self.assertIn(symbol, js)
+
+    def test_wave16_consolidated_toolbar_and_lazy_css(self):
+        html = (WEB / "index.html").read_text(encoding="utf-8")
+        # Initial HTML loads only core shell stylesheets; modal stylesheets load lazily.
+        for eager in ("app.css", "board_tools.css", "deck_ux.css", "workspace_ops.css",
+                      "host_switcher.css", "ops_hub.css"):
+            self.assertIn(f'href="/static/{eager}"', html)
+        for lazy in ("panels.css", "search_ui.css", "portable_ui.css",
+                     "fleet_ui.css", "settings_ui.css", "files_ui.css"):
+            self.assertNotIn(f'href="/static/{lazy}"', html)
+        # Consolidated toolbar replaces 5 separate ops pills with one #ops-hub button.
+        self.assertIn('id="ops-hub"', html)
+        for removed in ('id="lan-status"', 'id="forgejo"', 'id="doctor"', 'id="portable"', 'id="fleet"'):
+            self.assertNotIn(removed, html)
+
+    def test_wave17_md_image_and_terminal_links_wired(self):
+        js = (WEB / "app.js").read_text(encoding="utf-8")
+        self.assertIn('from "/static/term_links.js"', js)
+        self.assertIn("createTerminalLinkProvider", js)
+        self.assertIn("linkHandler: {activate() {}}", js)
+        self.assertIn("apiPrefix: () => hostSwitcher.apiPrefix()", js)
+        self.assertTrue((WEB / "md_viewer.js").is_file())
+        self.assertTrue((WEB / "term_links.js").is_file())
 
     def test_toolbar_and_project_actions_can_wrap(self):
         css = (WEB / "app.css").read_text(encoding="utf-8")
@@ -263,10 +288,12 @@ class WebTests(unittest.TestCase):
         helpers = r"""
             import assert from "node:assert/strict";
             import {createCodexProfileSelect} from "./web/fleet_ui.js";
+            import {createTabbedPanel, createOpsHub} from "./web/ops_hub.js";
             const nodes = new Map();
             function element(tag) {
               return {
                 tag, children: [], dataset: {}, value: "", classList: {add() {}, remove() {}},
+                get firstChild() { return this.children[0] ?? null; },
                 get options() { return this.children; },
                 append(...items) { this.children.push(...items); },
                 add(item) { this.append(item); },
@@ -274,7 +301,7 @@ class WebTests(unittest.TestCase):
                 replaceChildren(...items) { this.children = items; },
                 addEventListener(type, listener) { this["on" + type] = listener; },
                 showModal() { this.open = true; }, close() { this.open = false; },
-                setAttribute() {}, focus() {}, insertBefore() {},
+                setAttribute() {}, focus() {}, insertBefore() {}, scrollIntoView() {},
                 querySelector(key) {
                   if (!nodes.has(key)) nodes.set(key, element(key));
                   return nodes.get(key);
@@ -283,6 +310,7 @@ class WebTests(unittest.TestCase):
             }
             function Option(text, value) { this.value = value; }
             const document = Object.assign(element(), {
+              head: element("head"),
               createElement: element, createElementNS: (_, tag) => element(tag), querySelectorAll: () => []
             });
             const window = element(), location = {host: "localhost"};
@@ -302,6 +330,15 @@ class WebTests(unittest.TestCase):
             }
             const createForgejoPanel = servicePanel, createGitRemotesPanel = servicePanel,
                   createLanStatusPanel = servicePanel;
+            const createWorktreesPanel = servicePanel, createWorktreePruneBar = () => ({element: element()});
+            const createDoctorModal = servicePanel, createPortableModal = servicePanel,
+                  createFleetPanel = servicePanel, createSharedServerPanel = servicePanel;
+            const fakeModules = {
+              settings_ui: {createSettingsPanel},
+              portable_ui: {createRemotesPanel, createPortableModal},
+              panels: {createForgejoPanel, createGitRemotesPanel, createWorktreesPanel},
+              fleet_ui: {createFleetPanel, createSharedServerPanel, createCodexProfileSelect},
+            };
             const calls = [], replies = {
               "/api/health": {bind_mode: "loopback"},
               "/api/auth/me": {authenticated: true, role: "controller", loopback: true},
@@ -320,7 +357,15 @@ class WebTests(unittest.TestCase):
               const form = $("#content").children[0];
               return form.children.find(field => field.textContent === "Default harness").children[0].value;
             }
+            function openSettingsFromHost() {
+              $("#host").onclick();
+              return $("#content").children[1].children[0].onclick();
+            }
         """
+        client = client.replace(
+            'const p = import(jsHref)',
+            'const p = Promise.resolve(fakeModules[name])'
+        )
         result = subprocess.run(["node", "--input-type=module"], cwd=ROOT, input=helpers + client + checks,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -345,9 +390,10 @@ class WebTests(unittest.TestCase):
             assert.equal(profile.value, "light");
             await refresh();
             assert.equal(calls.filter(path => path === "/api/settings").length, 1);
+            // Accounts poll is throttled between ticks unless forced.
+            assert.equal(calls.filter(path => path === "/api/accounts").length, 1);
 
-            $("#host").onclick();
-            $("#content").children[1].onclick();
+            await openSettingsFromHost();
             onSaved({effective: {default_harness: "codex", default_codex_profile: "dev"}});
             assert.equal(projectHarness(), "codex");
             assert.equal(chooseCodexProfile(harness).value, "dev");
@@ -365,8 +411,7 @@ class WebTests(unittest.TestCase):
             replies["/api/settings"] = new Promise(resolve => finishRead = resolve);
             await refresh();
             assert.equal($("#connection").className, "online");
-            $("#host").onclick();
-            $("#content").children[1].onclick();
+            await openSettingsFromHost();
             onSaved({effective: {default_harness: "shell"}});
             finishRead({effective: {default_harness: "codex"}});
             await settle();
@@ -397,14 +442,14 @@ class WebTests(unittest.TestCase):
     def test_settings_save_refreshes_only_the_open_service_panel(self):
         self.run_settings_client("""
             await refresh();
-            for (const open of [$("#forgejo").onclick, $("#lan-status").onclick,
+            for (const open of [() => openOpsHub("forge"), () => openOpsHub("lan"),
                                 () => openGitRemotes({id: 1, name: "demo"})]) {
-              $("#host").onclick();
-              $("#content").children[1].onclick();
+              await openSettingsFromHost();
               modal.close();
               let finish;
               initialLoad = new Promise(resolve => finish = resolve);
               open();
+              await settle();
               const pending = onSaved({effective: {}});
               assert.equal(lastPanel.loads, 1);
               finish();
@@ -416,10 +461,12 @@ class WebTests(unittest.TestCase):
             }
             let finish;
             initialLoad = new Promise(resolve => finish = resolve);
-            $("#forgejo").onclick();
+            openOpsHub("forge");
+            await settle();
             const oldPanel = lastPanel;
             const pending = onSaved({effective: {}});
-            $("#lan-status").onclick();
+            openOpsHub("lan");
+            await settle();
             finish();
             await pending;
             assert.equal(oldPanel.loads, 1);

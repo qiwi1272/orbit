@@ -16,6 +16,13 @@ function badge(node, text, tone = "muted") {
   return node("span", "panel-badge panel-" + tone, text);
 }
 
+function commitBadges(node, ahead, behind) {
+  const row = node("div", "panel-row");
+  row.append(badge(node, ahead + " ahead", ahead ? "ok" : "muted"));
+  if (behind != null) row.append(badge(node, behind + " behind", behind ? "warn" : "muted"));
+  return row;
+}
+
 function frame(node, icon, button, title, symbol, refresh) {
   const element = node("section", "orbit-panel");
   const toolbar = node("div", "panel-row panel-toolbar");
@@ -28,10 +35,12 @@ function frame(node, icon, button, title, symbol, refresh) {
   return {element, info, reload, body};
 }
 
-function list(node, title, items = [], render, total = items.length) {
+function list(node, title, items = [], render, {total = items.length, tooltip} = {}) {
   const section = node("section", "panel-list");
   const count = total > items.length ? `${items.length} of ${total}` : items.length;
-  section.append(node("h4", "", title + " · " + count));
+  const heading = node("h4", "", title + " · " + count);
+  if (tooltip) heading.title = tooltip;
+  section.append(heading);
   if (items.length) {
     const rows = node("ul");
     for (const item of items) {
@@ -44,10 +53,10 @@ function list(node, title, items = [], render, total = items.length) {
   return section;
 }
 
-function commitList(node, title, commits, total) {
+function commitList(node, title, commits, options) {
   return list(node, title, commits, commit => [
     node("code", "accent", commit.short_sha), node("span", "", commit.subject)
-  ], total);
+  ], options);
 }
 
 function repoCard(node, repo) {
@@ -154,8 +163,9 @@ function gitComparison(node, data, form) {
   // For a selected destination, branch names the target even on a detached checkout.
   const {current_branch: current = data.branch} = data;
   const heading = node("div", "panel-row");
-  heading.append(node("h3", "", current || "Detached HEAD"), node("small", "", "HEAD"),
-    node("code", "accent", data.short_sha || "No commits yet"));
+  const head = node("div", "panel-row");
+  head.append(node("small", "", "HEAD"), node("code", "accent", data.short_sha || "No commits yet"));
+  heading.append(node("h3", "", current || "Detached HEAD"), head);
   card.append(heading);
   if (data.remotes.length) card.append(form);
   const ref = node("div", "panel-row panel-ref");
@@ -163,9 +173,8 @@ function gitComparison(node, data, form) {
     node("code", "", data.upstream || data.remote_ref || "None"));
   card.append(ref);
   if (data.upstream && data.short_sha) {
-    ref.append(badge(node, data.ahead + " ahead", data.ahead ? "ok" : "muted"),
-      badge(node, data.behind + " behind", data.behind ? "warn" : "muted"));
-    card.append(commitList(node, "Unpushed commits", data.unpushed_commits, data.ahead));
+    ref.append(commitBadges(node, data.ahead, data.behind));
+    card.append(commitList(node, "Unpushed commits", data.unpushed_commits, {total: data.ahead}));
   } else if (data.short_sha) {
     card.append(node("p", "panel-warn", data.remote_ref
       ? "This tracking ref is unavailable locally." : "No upstream available for comparison."));
@@ -255,7 +264,8 @@ function preview(node, text) {
 
 function inspection(node, tree) {
   const result = node("div", "panel-inspection");
-  result.append(commitList(node, "Commits ahead of " + tree.base_ref, tree.commits));
+  const base = /^[0-9a-f]{12,64}$/i.test(tree.base_ref) ? tree.base_ref.slice(0, 8) : tree.base_ref;
+  result.append(commitList(node, "Commits ahead of " + base, tree.commits, {tooltip: tree.base_ref}));
   if (tree.status_short) result.append(preview(node, tree.status_short));
   result.append(node("h4", "", "Diff stat"), preview(node, tree.diff_stat || "No changes"));
 
@@ -281,11 +291,11 @@ export function createWorktreesPanel({request, node, icon, button, project, writ
     const heading = node("div", "panel-row");
     const title = node("h3", "", tree.branch || "Detached HEAD");
     title.title = tree.path;
-    heading.append(title, badge(node, tree.ahead + " ahead", tree.ahead ? "ok" : "muted"));
-    if (tree.behind) heading.append(badge(node, tree.behind + " behind", "warn"));
+    const badges = commitBadges(node, tree.ahead, tree.behind || null);
     const state = node("span");
-    heading.append(state);
-    if (tree.orphaned) heading.append(badge(node, "Orphaned", "warn"));
+    badges.append(state);
+    if (tree.orphaned) badges.append(badge(node, "Orphaned", "warn"));
+    heading.append(title, badges);
     const ref = node("div", "panel-row panel-ref");
     ref.append(node("code", "accent", tree.short_sha), node("code", "", tree.name));
     if (tree.session_id) ref.append(node("small", "", `Session #${tree.session_id} · ${tree.session_state}`));

@@ -1,16 +1,36 @@
-// Orbit v0.14 · same-origin daemon client
-import {createForgejoPanel, createWorktreesPanel, createGitRemotesPanel} from "/static/panels.js";
+// Orbit workspace · same-origin daemon client
 import {createBoardFilter, createPromptHistory, createLanStatusPanel} from "/static/board_tools.js";
 import {createActivityPulse, createShortcutManager, createSnapshotDialog} from "/static/deck_ux.js";
 import {createHealthBar, createBatchModal, createDoctorModal, createWorktreePruneBar} from "/static/workspace_ops.js";
-import {createSearchModal, createLogExportDialog, createTimelineView} from "/static/search_ui.js";
-import {createPortableModal, createRemotesPanel} from "/static/portable_ui.js";
-import {createSharedServerPanel, createFleetPanel, createCodexProfileSelect} from "/static/fleet_ui.js";
+import {createCodexProfileSelect} from "/static/fleet_ui.js";
 import {createHostSwitcher, formatHostBadge} from "/static/host_switcher.js";
-import {createSettingsPanel} from "/static/settings_ui.js";
-import {createFilesPanel} from "/static/files_ui.js";
+import {createTabbedPanel, createOpsHub} from "/static/ops_hub.js";
+import {createTerminalLinkProvider} from "/static/term_links.js";
 
 const $ = (selector, root = document) => root.querySelector(selector);
+const loadedCss = new Set();
+function ensureCss(href) {
+  if (!href || loadedCss.has(href)) return;
+  loadedCss.add(href);
+  if (typeof document.head?.append !== "function") return;
+  if (document.querySelector(`link[href="${href}"]`)) return;
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = href;
+  document.head.append(link);
+}
+const lazyMods = new Map();
+function loadFeature(name, jsHref, cssHref) {
+  ensureCss(cssHref);
+  if (!lazyMods.has(name)) {
+    const p = import(jsHref).catch(err => {
+      lazyMods.delete(name);
+      throw err;
+    });
+    lazyMods.set(name, p);
+  }
+  return lazyMods.get(name);
+}
 const template = id => $(id).content.firstElementChild.cloneNode(true);
 const find = (items, id) => items.find(item => item.id === id);
 const terminalState = state => ["exited", "error"].includes(state);
@@ -26,11 +46,13 @@ let effectiveSettings = {};
 let project, session, group, view = "one", board;
 let health, me, generation = 0, refreshingGeneration = null, socketReadOnly = false;
 let layoutKey, catalogKey, activeDeck = null, activeGridProject = null, showArchived = false;
+let pollTick = 0, lastOpsTab = "fleet", lastRepoTab = "worktrees";
 const activityPulse = createActivityPulse();
 const hostSwitcher = createHostSwitcher({
   request, node, icon, button,
   onSelectHost: () => {
     generation++;
+    pollTick = 0;
     socketReadOnly = false;
     me = project = session = group = board = layoutKey = catalogKey = null;
     projects = sessions = groups = accounts = codexProfiles = [];
@@ -42,7 +64,7 @@ const hostSwitcher = createHostSwitcher({
     refresh();
   },
 });
-$("#toolbar").insertBefore(hostSwitcher.element, $("#lan-status"));
+$("#toolbar").insertBefore(hostSwitcher.element, $("#search-all"));
 const writable = () => me?.role === "controller";
 
 function node(tag, cls, text) {
@@ -114,7 +136,7 @@ function lock() {
   $("#account span").textContent = "Accounts";
   $("#account b").textContent = $("#account").title = "";
   $("#host").replaceChildren(icon("network"), node("span", "", "Pair"));
-  $("#switch").disabled = $("#lan-status").disabled = $("#forgejo").disabled = $("#search-all").disabled = $("#doctor").disabled = $("#portable").disabled = $("#fleet").disabled = $("#account").disabled = $("#host").disabled = $("#new-project").disabled = true;
+  $("#switch").disabled = $("#search-all").disabled = $("#ops-hub").disabled = $("#account").disabled = $("#host").disabled = $("#new-project").disabled = true;
   document.title = "Orbit";
   notice("");
   if (!pair.open) pair.showModal();
@@ -172,7 +194,7 @@ $("form", pair).onsubmit = async event => {
   }
 };
 
-async function refresh() {
+async function refresh({forceAccounts = false} = {}) {
   const epoch = generation;
   if (refreshingGeneration === epoch || pair.open) return;
   refreshingGeneration = epoch;
@@ -189,14 +211,19 @@ async function refresh() {
     const roleChanged = me?.role !== identity.role;
     me = identity;
     if (roleChanged) applyRole(me.role);
+    const fetchAccounts = forceAccounts || pollTick === 0 || pollTick % 5 === 0;
     const [p, s, g, a] = await Promise.all([
-      request("/api/projects?include_archived=1"), request("/api/sessions"), request("/api/groups"), request("/api/accounts")
+      request("/api/projects?include_archived=1"),
+      request("/api/sessions"),
+      request("/api/groups"),
+      fetchAccounts ? request("/api/accounts") : Promise.resolve(null),
     ]);
     if (epoch !== generation) return;
+    pollTick++;
     $("#connection").textContent = `Connected · v${health.version}`;
     $("#connection").className = "online";
-    $("#switch").disabled = $("#lan-status").disabled = $("#forgejo").disabled = $("#search-all").disabled = $("#doctor").disabled = $("#portable").disabled = $("#fleet").disabled = $("#account").disabled = $("#host").disabled = false;
-    accounts = a.accounts;
+    $("#switch").disabled = $("#search-all").disabled = $("#ops-hub").disabled = $("#account").disabled = $("#host").disabled = false;
+    if (a) accounts = a.accounts;
     const key = JSON.stringify([p.projects, s.sessions, g.groups, me.role]);
     if (key !== catalogKey) {
       const initial = !catalogKey;
@@ -222,7 +249,7 @@ async function refresh() {
     if (refreshingGeneration === epoch) refreshingGeneration = null;
   }
 }
-$("#refresh-button").onclick = refresh;
+$("#refresh-button").onclick = () => refresh({forceAccounts: true});
 window.addEventListener("online", refresh);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 6000);
@@ -271,29 +298,81 @@ function showServicePanel(title, panel) {
   showPanel(title, panel.element);
   activeServicePanel = {panel, ready: panel.refresh()};
 }
-function openFiles(p, worktree = "") {
+function trackServicePanel(panel) {
+  const tracked = {
+    panel,
+    ready: Promise.resolve(),
+  };
+  const origRefresh = panel.refresh?.bind(panel);
+  if (origRefresh) {
+    panel.refresh = (...args) => {
+      const p = Promise.resolve(origRefresh(...args));
+      tracked.ready = p;
+      return p;
+    };
+  }
+  activeServicePanel = tracked;
+  return panel;
+}
+async function openFiles(p, worktree = "", relPath = "", options = {}) {
   if (!p) return;
-  const panel = createFilesPanel({request, node, icon, button, project: p, initialWorktree: worktree});
-  showPanel("Files · " + p.name, panel.element);
-  panel.refresh();
+  showPanel("Files · " + p.name, node("p", "tabbed-panel-loading", "Loading…"));
+  try {
+    const mod = await loadFeature("files_ui", "/static/files_ui.js", "/static/files_ui.css");
+    const panel = mod.createFilesPanel({
+      request, node, icon, button, project: p, initialWorktree: worktree,
+      apiPrefix: () => hostSwitcher.apiPrefix(),
+    });
+    showPanel("Files · " + p.name, panel.element);
+    if (relPath) await panel.openPath(relPath, worktree, options);
+    else await panel.refresh();
+  } catch (err) {
+    showPanel("Files · " + p.name, node("p", "error", err.message || "Could not load Files."));
+  }
+}
+function openRepo(p, initialTab = lastRepoTab) {
+  if (!p) return;
+  showPanel("Repository · " + p.name, node("div"));
+  const hub = createTabbedPanel({
+    node, icon, ariaLabel: "Repository", initialTab,
+    onTabChange: id => {
+      lastRepoTab = id;
+      if (id !== "git") activeServicePanel = null;
+    },
+    tabs: [
+      {
+        id: "worktrees", label: "Worktrees", icon: "folder",
+        load: async () => {
+          const mod = await loadFeature("panels", "/static/panels.js", "/static/panels.css");
+          const panel = mod.createWorktreesPanel({
+            request, node, icon, button, project: p, writable, onNotice: notice,
+            onOpenFiles: (proj, wtName) => openFiles(proj, wtName),
+          });
+          const pruneBar = createWorktreePruneBar({
+            request, node, icon, button, projectId: p.id, writable, onPruned: () => panel.refresh(),
+          });
+          const wrap = node("div", "worktrees-wrap");
+          wrap.append(pruneBar.element, panel.element);
+          return {element: wrap, refresh: () => panel.refresh()};
+        },
+      },
+      {
+        id: "git", label: "Git remotes", icon: "network",
+        load: async () => {
+          const mod = await loadFeature("panels", "/static/panels.js", "/static/panels.css");
+          return trackServicePanel(mod.createGitRemotesPanel({request, node, icon, button, project: p}));
+        },
+      },
+    ],
+  });
+  $("#content").replaceChildren(hub.element);
+  return hub;
 }
 function openGitRemotes(p) {
-  if (!p) return;
-  const panel = createGitRemotesPanel({request, node, icon, button, project: p});
-  showServicePanel("Git Remotes · " + p.name, panel);
+  return openRepo(p, "git");
 }
 function openWorktrees(p) {
-  const panel = createWorktreesPanel({
-    request, node, icon, button, project: p, writable, onNotice: notice,
-    onOpenFiles: (proj, wtName) => openFiles(proj, wtName),
-  });
-  const pruneBar = createWorktreePruneBar({
-    request, node, icon, button, projectId: p.id, writable, onPruned: () => panel.refresh(),
-  });
-  const wrap = node("div", "worktrees-wrap");
-  wrap.append(pruneBar.element, panel.element);
-  showPanel("Worktrees · " + p.name, wrap);
-  panel.refresh();
+  return openRepo(p, "worktrees");
 }
 function openBatch(g) {
   if (!g) return;
@@ -302,17 +381,29 @@ function openBatch(g) {
   });
   showPanel("Batch · " + g.name, dialog.element);
 }
-function openTimeline(g) {
+async function openTimeline(g) {
   if (!g) return;
-  const panel = createTimelineView({request, node, icon, button});
-  showPanel("Timeline · " + g.name, panel.element);
-  panel.load(g.id);
+  showPanel("Timeline · " + g.name, node("p", "tabbed-panel-loading", "Loading…"));
+  try {
+    const mod = await loadFeature("search_ui", "/static/search_ui.js", "/static/search_ui.css");
+    const panel = mod.createTimelineView({request, node, icon, button});
+    showPanel("Timeline · " + g.name, panel.element);
+    panel.load(g.id);
+  } catch (err) {
+    showPanel("Timeline · " + g.name, node("p", "error", err.message || "Could not load Timeline."));
+  }
 }
-function openLog(s) {
+async function openLog(s) {
   if (!s) return;
-  const dialog = createLogExportDialog({request, node, icon, button});
-  showPanel("Log · " + label(s), dialog.element);
-  dialog.load(s.id, label(s));
+  showPanel("Log · " + label(s), node("p", "tabbed-panel-loading", "Loading…"));
+  try {
+    const mod = await loadFeature("search_ui", "/static/search_ui.js", "/static/search_ui.css");
+    const dialog = mod.createLogExportDialog({request, node, icon, button});
+    showPanel("Log · " + label(s), dialog.element);
+    dialog.load(s.id, label(s));
+  } catch (err) {
+    showPanel("Log · " + label(s), node("p", "error", err.message || "Could not load Log."));
+  }
 }
 function openSnapshot(g) {
   if (!g) return;
@@ -320,38 +411,85 @@ function openSnapshot(g) {
   showPanel("Snapshot · " + g.name, dialog.element);
   dialog.load(g.id);
 }
-$("#modal button").onclick = () => modal.close();
-$("#lan-status").onclick = () => {
-  const panel = createLanStatusPanel({request, node, icon, button});
-  showServicePanel("LAN Status", panel);
-};
-$("#forgejo").onclick = () => {
-  const panel = createForgejoPanel({request, node, icon, button});
-  showServicePanel("Forgejo CI & PRs", panel);
-};
-$("#doctor").onclick = () => {
-  const panel = createDoctorModal({request, node, icon, button});
-  showPanel("Orbit Doctor", panel.element);
-  panel.refresh();
-};
-$("#search-all").onclick = () => {
-  const panel = createSearchModal({
-    request, node, icon, button,
-    onSelectProject: item => {
-      const target = find(projects, item.id);
-      if (target) { modal.close(); selectProject(target); }
+function openOpsHub(initialTab = lastOpsTab) {
+  showPanel("Operations", node("div"));
+  const hub = createOpsHub({
+    node, icon, initialTab,
+    onTabChange: id => {
+      lastOpsTab = id;
+      if (id !== "lan" && id !== "forge") activeServicePanel = null;
     },
-    onSelectGroup: item => {
-      const target = find(groups, item.id);
-      if (target) { modal.close(); selectGroup(target); }
-    },
-    onSelectSession: item => {
-      const target = find(sessions, item.id);
-      if (target) { modal.close(); selectChat(target); }
-    },
+    tabs: [
+      {
+        id: "fleet", label: "Fleet", icon: "network",
+        load: async () => {
+          const mod = await loadFeature("fleet_ui", "/static/fleet_ui.js", "/static/fleet_ui.css");
+          const fleet = mod.createFleetPanel({request, node, icon, button});
+          const shared = mod.createSharedServerPanel({request, node, icon, button, writable, onNotice: notice});
+          const stack = node("div", "fleet-modal-stack");
+          stack.append(fleet.element, shared.element);
+          return {
+            element: stack,
+            refresh: () => Promise.all([fleet.refresh(), shared.refresh(), loadCodexProfiles()]),
+          };
+        },
+      },
+      {
+        id: "lan", label: "LAN", icon: "monitor",
+        load: async () => trackServicePanel(createLanStatusPanel({request, node, icon, button})),
+      },
+      {
+        id: "forge", label: "Forge", icon: "network",
+        load: async () => {
+          const mod = await loadFeature("panels", "/static/panels.js", "/static/panels.css");
+          return trackServicePanel(mod.createForgejoPanel({request, node, icon, button}));
+        },
+      },
+      {
+        id: "doctor", label: "Doctor", icon: "board",
+        load: async () => createDoctorModal({request, node, icon, button}),
+      },
+      {
+        id: "backup", label: "Backup", icon: "collect",
+        load: async () => {
+          const mod = await loadFeature("portable_ui", "/static/portable_ui.js", "/static/portable_ui.css");
+          return mod.createPortableModal({
+            request, node, icon, button, writable,
+            onImported: () => { catalogKey = null; refresh({forceAccounts: true}); },
+          });
+        },
+      },
+    ],
   });
-  showPanel("Search workspace", panel.element);
-  panel.focus();
+  $("#content").replaceChildren(hub.element);
+  return hub;
+}
+$("#modal button").onclick = () => modal.close();
+$("#ops-hub").onclick = () => openOpsHub();
+$("#search-all").onclick = async () => {
+  showPanel("Search workspace", node("p", "tabbed-panel-loading", "Loading…"));
+  try {
+    const mod = await loadFeature("search_ui", "/static/search_ui.js", "/static/search_ui.css");
+    const panel = mod.createSearchModal({
+      request, node, icon, button,
+      onSelectProject: item => {
+        const target = find(projects, item.id);
+        if (target) { modal.close(); selectProject(target); }
+      },
+      onSelectGroup: item => {
+        const target = find(groups, item.id);
+        if (target) { modal.close(); selectGroup(target); }
+      },
+      onSelectSession: item => {
+        const target = find(sessions, item.id);
+        if (target) { modal.close(); selectChat(target); }
+      },
+    });
+    showPanel("Search workspace", panel.element);
+    panel.focus();
+  } catch (err) {
+    showPanel("Search workspace", node("p", "error", err.message || "Could not load Search."));
+  }
 };
 $("#account").onclick = () => {
   const list = node("div", "accounts");
@@ -366,13 +504,7 @@ $("#account").onclick = () => {
     list.append(item);
   }
   show("Accounts & quota remaining", list);
-};
-$("#portable").onclick = () => {
-  const panel = createPortableModal({
-    request, node, icon, button, writable,
-    onImported: () => { catalogKey = null; refresh(); },
-  });
-  showPanel("Backup & Restore", panel.element);
+  refresh({forceAccounts: true});
 };
 async function loadEffectiveSettings() {
   const previous = effectiveSettings;
@@ -392,20 +524,14 @@ async function loadCodexProfiles() {
     // Profiles stay optional when the endpoint is unavailable.
   }
 }
-$("#fleet").onclick = () => {
-  const fleet = createFleetPanel({request, node, icon, button});
-  const shared = createSharedServerPanel({request, node, icon, button, writable, onNotice: notice});
-  const stack = node("div", "fleet-modal-stack");
-  stack.append(fleet.element, shared.element);
-  showPanel("Fleet & Shared Servers", stack);
-  fleet.refresh();
-  shared.refresh();
-  loadCodexProfiles();
-};
-$("#host").onclick = () => {
-  const info = node("p", "", `${location.host} · ${health.bind_mode} · ${me.role}`);
-  const settingsBtn = button("Settings & Remotes", () => {
-    const settingsPanel = createSettingsPanel({
+async function openSettingsRemotes() {
+  showPanel("Settings & Remotes", node("p", "tabbed-panel-loading", "Loading…"));
+  try {
+    const [settingsMod, portableMod] = await Promise.all([
+      loadFeature("settings_ui", "/static/settings_ui.js", "/static/settings_ui.css"),
+      loadFeature("portable_ui", "/static/portable_ui.js", "/static/portable_ui.css"),
+    ]);
+    const settingsPanel = settingsMod.createSettingsPanel({
       request, node, icon, button, writable,
       onSaved: async result => {
         effectiveSettings = result?.effective ?? effectiveSettings;
@@ -417,22 +543,52 @@ $("#host").onclick = () => {
         if (modal.open && active === activeServicePanel) active.panel?.refresh?.();
       },
     });
-    const remotesPanel = createRemotesPanel({request, node, icon, button, writable});
+    const remotesPanel = portableMod.createRemotesPanel({request, node, icon, button, writable});
     const stack = node("div", "fleet-modal-stack");
     stack.append(settingsPanel.element, remotesPanel.element);
     showPanel("Settings & Remotes", stack);
     settingsPanel.refresh();
     remotesPanel.refresh();
-  }, "", "network");
-  const logout = button("Sign out", async () => {
-    try {
-      await request("/api/auth/logout", {});
-      lock();
-    } catch (error) {
-      info.textContent = error.message;
-    }
-  });
-  show("Orbit " + health.version, info, settingsBtn, ...(health.auth_required || !me.loopback ? [logout] : []));
+  } catch (err) {
+    showPanel("Settings & Remotes", node("p", "error", err.message || "Could not load Settings."));
+  }
+}
+$("#host").onclick = () => {
+  const info = node("p", "", `${location.host} · ${health.bind_mode} · ${me.role}`);
+  const feedback = node("p", "muted", "");
+  const settingsBtn = button("Settings & Remotes", openSettingsRemotes, "", "network");
+  const actions = [settingsBtn];
+  if (writable() && me.loopback && health.auth_required) {
+    const revoke = button("Revoke all browser sessions", async () => {
+      revoke.disabled = true;
+      feedback.className = "muted";
+      feedback.textContent = "Revoking browser sessions…";
+      try {
+        const res = await request("/api/auth/revoke-all", {});
+        feedback.textContent = `Revoked ${res.revoked_sessions} browser session(s), closed ${res.closed_websockets} WebSocket(s).`;
+      } catch (error) {
+        feedback.className = "error";
+        feedback.textContent = error.message;
+      } finally {
+        revoke.disabled = !writable();
+      }
+    }, "stop", "stop", true);
+    actions.push(revoke);
+  }
+  if (health.auth_required || !me.loopback) {
+    actions.push(button("Sign out", async () => {
+      try {
+        await request("/api/auth/logout", {});
+        lock();
+      } catch (error) {
+        feedback.className = "error";
+        feedback.textContent = error.message;
+      }
+    }));
+  }
+  const row = node("div", "host-actions");
+  row.append(...actions);
+  show("Orbit " + health.version, info, row, feedback);
 };
 
 // Project, chat and group creation
@@ -969,8 +1125,7 @@ function render() {
     const actions = node("div", "context-actions");
     actions.append(
       button("Files", () => openFiles(project), "", "folder"),
-      button("Git", () => openGitRemotes(project), "", "network"),
-      button("Worktrees", () => openWorktrees(project), "", "folder"),
+      button("Repo", () => openRepo(project), "", "folder"),
       button("Manage", () => manageProject(project), "", "board")
     );
     if (split) {
@@ -1447,7 +1602,7 @@ function fallback(screen) {
   };
 }
 
-function xterm(screen, send) {
+function xterm(screen, send, targetSession = null) {
   const host = node("div", "term-host");
   screen.replaceChildren(host);
   const term = new window.Terminal({
@@ -1455,10 +1610,25 @@ function xterm(screen, send) {
     fontFamily: '"JetBrains Mono", "DejaVu Sans Mono", "Liberation Mono", Consolas, monospace',
     fontSize: 14, lineHeight: 1.15, scrollback: 20000,
     scrollSensitivity: 3, fastScrollSensitivity: 8, altClickMovesCursor: false,
+    // Suppress xterm's built-in OSC-8 hyperlink opener; only scoped Ctrl/Cmd+Click paths open in Files.
+    linkHandler: {activate() {}},
     theme: {background: "#101822", foreground: "#eff5fa", cursor: "#74e3c0", selectionBackground: "#345569"}
   });
   const fit = new window.FitAddon.FitAddon();
   term.loadAddon(fit);
+  if (targetSession && typeof term.registerLinkProvider === "function") {
+    term.loadAddon(createTerminalLinkProvider({
+      getProject: () => find(projects, targetSession.project_id) || null,
+      getWorktreePath: () => targetSession.worktree_path || null,
+      getWorktreeName: () => targetSession.worktree_path
+        ? targetSession.worktree_path.replace(/\/+$/, "").split("/").pop()
+        : "",
+      onOpenFile: ({path, worktree, line}) => {
+        const proj = find(projects, targetSession.project_id) || null;
+        if (proj) openFiles(proj, worktree || "", path, {line});
+      },
+    }));
+  }
   term.open(host);
   term.onData(send);
   term.attachCustomKeyEventHandler(e => {
@@ -1717,7 +1887,7 @@ function mount(s, container, role) {
       terminal?.dispose();
       screen.replaceChildren();
       if (vendored) {
-        try { terminal = xterm(screen, send); } catch { terminal = null; }
+        try { terminal = xterm(screen, send, s); } catch { terminal = null; }
       }
       if (!vendored || !terminal) terminal = fallback(screen);
       line.hidden = Boolean(terminal.enable);

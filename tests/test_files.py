@@ -169,9 +169,12 @@ class DirectoryTests(ProjectCase):
 
     def test_invalid_options(self):
         self.write("file")
+        (self.root / "pic.gif").write_bytes(b"GIF89a")
         for bad in (True, -1, 1.5, "1", None):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 files.list_directory(self.root, limit=bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                files.read_file_image(self.root, "pic.gif", max_bytes=bad)
             for key in ("max_bytes", "max_lines"):
                 with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
                     files.read_file_preview(self.root, "file", **{key: bad})
@@ -193,6 +196,8 @@ class PreviewTests(ProjectCase):
                 PermissionError, r"^Sensitive file preview blocked\.$"
             ):
                 files.read_file_preview(self.root, rel, redact=False)
+            with self.subTest(name=name), self.assertRaises(PermissionError):
+                files.read_file_image(self.root, rel)
         for name in (".environment", "id_rsa.pub", "key.txt", "a.token.example"):
             self.write(name)
             self.assertEqual(files.read_file_preview(self.root, name)["content"], "example\n")
@@ -203,7 +208,8 @@ class PreviewTests(ProjectCase):
         self.write("sub/notes", text)
         result = files.read_file_preview(str(self.root), "./sub//notes")
         self.assertEqual(result, {
-            "path": "sub/notes", "binary": False, "size": len(text), "truncated": False,
+            "path": "sub/notes", "binary": False, "image": False,
+            "size": len(text), "truncated": False,
             "lines": 4, "content": "service_token=[redacted]\nPassword: [redacted]\n"
                                     "Authorization: [redacted]\nkeep=ok\n",
         })
@@ -225,12 +231,12 @@ class PreviewTests(ProjectCase):
         self.write("empty", "")
         self.assertEqual(files.read_file_preview(self.root, "empty"), {
             "path": "empty", "size": 0, "lines": 0, "truncated": False,
-            "binary": False, "content": "",
+            "binary": False, "image": False, "content": "",
         })
         (self.root / "binary").write_bytes(b"text\n\0data")
         self.assertEqual(files.read_file_preview(self.root, "binary", max_lines=1), {
             "path": "binary", "size": 10, "lines": 0, "truncated": False,
-            "binary": True, "content": None,
+            "binary": True, "image": False, "content": None,
         })
         os.mkfifo(self.root / "pipe")
         for path in ("", "pipe"):
@@ -282,6 +288,141 @@ assert sys.path == before
 """
         subprocess.run([sys.executable, "-I", "-B", "-c", code, files.__file__, str(self.root)],
                        check=True, cwd=self.outside, timeout=5)
+
+
+class ImageTests(ProjectCase):
+    png = b"\x89PNG\r\n\x1a\n"
+
+    def test_matching_raster_headers_and_normalized_raw_response(self):
+        (self.root / "images").mkdir()
+        for name, header, media_type in (
+            ("pic.png", self.png, "image/png"),
+            ("pic.PNG", self.png, "image/png"),
+            ("pic.jpg", b"\xff\xd8\xff\xe0", "image/jpeg"),
+            ("pic.jpeg", b"\xff\xd8\xff\xe1", "image/jpeg"),
+            ("pic.webp", b"RIFF\x08\x00\x00\x00WEBP", "image/webp"),
+            ("old.gif", b"GIF87a", "image/gif"),
+            ("pic.gif", b"GIF89a", "image/gif"),
+        ):
+            with self.subTest(name=name):
+                data = header + b"\x00\x01\x02\xff"
+                (self.root / "images" / name).write_bytes(data)
+                rel = f"./images//{name}"
+                self.assertEqual(files.read_file_image(str(self.root), rel), {
+                    "path": f"images/{name}", "size": len(data), "media_type": media_type,
+                    "data": data,
+                })
+                self.assertIs(files.read_file_preview(self.root, rel)["image"], True)
+
+    def test_header_check_does_not_expand_preview_content(self):
+        (self.root / "pic.webp").write_bytes(b"RIFF\x04\x00\x00\x00WEBP")
+        self.assertEqual(files.read_file_preview(self.root, "pic.webp", max_bytes=1), {
+            "path": "pic.webp", "size": 12, "binary": False, "image": True,
+            "content": "R", "lines": 1, "truncated": True,
+        })
+
+    def test_disallowed_suffixes_even_with_valid_magic(self):
+        for name in ("pic.svg", "pic.html", "pic.pdf", "pic.txt", "pic.png.bin", "pic"):
+            with self.subTest(name=name):
+                (self.root / name).write_bytes(self.png)
+                self.assertIs(files.read_file_preview(self.root, name)["image"], False)
+                with self.assertRaises(ValueError):
+                    files.read_file_image(self.root, name)
+
+    def test_spoofed_truncated_and_mismatched_headers(self):
+        for name, data in (
+            ("pic.png", b"<svg/>"), ("pic.png", self.png[:-1]), ("pic.png", b""),
+            ("pic.jpg", self.png), ("pic.jpeg", b"\xff\xd8\x00"),
+            ("pic.webp", b"RIFF1234WAVE"), ("pic.webp", b"FAKE1234WEBP"),
+            ("pic.gif", b"GIF88a"), ("pic.gif", b" GIF89a"),
+        ):
+            with self.subTest(name=name, data=data):
+                (self.root / name).write_bytes(data)
+                self.assertIs(files.read_file_preview(self.root, name)["image"], False)
+                with self.assertRaisesRegex(ValueError, r"^Unsupported or invalid image file\.$"):
+                    files.read_file_image(self.root, name)
+
+    def test_image_size_limit_is_inclusive(self):
+        self.assertEqual(files.MAX_IMAGE_BYTES, 8 * 1024 * 1024)
+        path = self.root / "pic.png"
+        path.write_bytes(self.png)
+        self.assertEqual(files.read_file_image(self.root, path.name, max_bytes=8)["data"], self.png)
+        with self.assertRaises(ValueError):
+            files.read_file_image(self.root, path.name, max_bytes=7)
+        with path.open("r+b") as stream:
+            stream.truncate(files.MAX_IMAGE_BYTES)
+            self.assertIs(files.read_file_preview(self.root, path.name)["image"], True)
+            self.assertEqual(len(files.read_file_image(self.root, path.name)["data"]),
+                             files.MAX_IMAGE_BYTES)
+            stream.truncate(files.MAX_IMAGE_BYTES + 1)
+        self.assertIs(files.read_file_preview(self.root, path.name)["image"], False)
+        with self.assertRaises(ValueError):
+            files.read_file_image(self.root, path.name)
+        with self.assertRaises(ValueError):
+            files.read_file_image(self.root, path.name, max_bytes=files.MAX_IMAGE_BYTES + 1)
+
+    def test_image_growing_past_limit_during_read_is_rejected(self):
+        path = self.root / "pic.png"
+        path.write_bytes(self.png)
+        real_read = os.read
+
+        def grow(fd, count):
+            self.assertEqual(count, len(self.png) + 1)
+            with path.open("ab") as stream:
+                stream.write(b"extra")
+            return real_read(fd, count)
+
+        with patch.object(os, "read", side_effect=grow), self.assertRaises(ValueError):
+            files.read_file_image(self.root, path.name, max_bytes=len(self.png))
+
+    def test_image_handles_short_reads(self):
+        path = self.root / "pic.png"
+        path.write_bytes(self.png)
+        real_read = os.read
+        calls = []
+
+        def short_read(fd, count):
+            calls.append(count)
+            return real_read(fd, min(count, 4))
+
+        with patch.object(os, "read", side_effect=short_read):
+            result = files.read_file_image(self.root, path.name)
+        self.assertEqual(result["data"], self.png)
+        self.assertEqual(result["size"], len(self.png))
+        self.assertGreater(len(calls), 1)
+
+    def test_sensitive_names_links_and_out_of_scope_paths(self):
+        target = self.root / "pic.png"
+        target.write_bytes(self.png)
+        (self.root / "link.png").symlink_to(target)
+        (self.root / "alias").symlink_to(self.root)
+        (self.root / "dir.png").mkdir()
+        for reader in (files.read_file_image, files.read_file_preview):
+            for name in (".ENV.local.png", ".env_backup.png"):
+                (self.root / name).write_bytes(self.png)
+                with self.subTest(reader=reader.__name__, name=name), self.assertRaises(PermissionError):
+                    reader(self.root, name)
+            for path in ("link.png", "alias/pic.png", "dir.png", str(target), "../pic.png",
+                         ".git/pic.png"):
+                with self.subTest(reader=reader.__name__, path=path), self.assertRaises(ValueError):
+                    reader(self.root, path)
+
+    def test_changed_regular_file_rejected_at_open(self):
+        path = self.root / "pic.png"
+        replacement = self.root / "other.png"
+        path.write_bytes(self.png + b"a")
+        replacement.write_bytes(self.png + b"b")
+        real_open = os.open
+
+        def swap(name, flags, *, dir_fd=None):
+            if name == path.name:
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                replacement.replace(path)
+            return real_open(name, flags, dir_fd=dir_fd)
+
+        with patch.object(os, "open", side_effect=swap), self.assertRaises(ValueError):
+            files.read_file_image(self.root, path.name)
+        self.assertFalse(replacement.exists())
 
 
 @unittest.skipUnless(shutil.which("git"), "requires local Git")

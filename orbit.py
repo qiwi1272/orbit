@@ -1,4 +1,4 @@
-"""Orbit 0.16.1 • Linux account panel and Workspace launcher. Python 3.9+."""
+"""Orbit 0.17.0 • Linux account panel and Workspace launcher. Python 3.9+."""
 import argparse
 import re
 import sqlite3

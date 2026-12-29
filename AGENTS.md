@@ -54,7 +54,10 @@ Orbit is a Python 3.9+ Linux panel, local daemon (`orbitd`), coordination CLI (`
 - `web/fleet_ui.{js,css}` — Shared-server status/start panel, multi-daemon fleet overview, and Codex `-p` profile selector.
 - `web/host_switcher.{js,css}` — Multi-daemon Workspace host switcher, active host/role badge, and explicit mismatch/offline recovery banner.
 - `web/settings_ui.{js,css}` — Unified non-secret Settings panel (`GET`/`PATCH /api/settings`) with env-override badges and observer read-only guards.
-- `web/files_ui.{js,css}` — Read-only scoped project and worktree file browser with breadcrumbs, Git markers, and redacted file preview.
+- `web/files_ui.{js,css}` — Read-only scoped project and worktree file browser with breadcrumbs, Git markers, pure-DOM Markdown (`web/md_viewer.js`) and safe raster image previews.
+- `web/term_links.js` — Conservative `Ctrl+Click`/`Cmd+Click` in-project terminal file-path link provider (zero OSC-8, zero external URLs).
+- `web/ops_hub.{js,css}` — Accessible lazy-loaded tabbed modal component (`createTabbedPanel`, `createOpsHub`) powering the consolidated **Ops** and **Repo** hubs.
+- `scripts/orbit_demo.py` — Disposable fictional `"Atlas"` demo workspace seeder, read-only preview server, and headless screenshot capture kit.
 - `docs/terms.md` — Policy boundaries and compliance red lines.
 - `docs/orbitd-contract.md` — Locked daemon REST/WS contract.
 

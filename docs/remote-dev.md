@@ -68,7 +68,7 @@ dev continue while its daemon runs.
 
 ### Save the connection in Remotes
 
-In Orbit 0.16.1, open the **local daemon's** Workspace on the client.
+In Orbit 0.17.0, open the **local daemon's** Workspace on the client.
 Click the host badge, choose **Settings & Remotes** and use **Add Profile**
 with these values. The URL points to the client end of the tunnel. The SSH
 host is the machine that runs the daemon.

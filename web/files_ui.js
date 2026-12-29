@@ -1,3 +1,5 @@
+import {renderMarkdown} from "/static/md_viewer.js";
+
 // The daemon scopes all paths and supplies bounded, redacted preview text.
 function fileSize(bytes) {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -9,7 +11,7 @@ function fileSize(bytes) {
   return `${Number(bytes.toFixed(1))} ${units[unit]}`;
 }
 
-export function createFilesPanel({request, node, icon, button, project, initialWorktree = ""}) {
+export function createFilesPanel({request, node, icon, button, project, initialWorktree = "", apiPrefix = () => ""}) {
   const element = node("section", "files-panel");
   const toolbar = node("div", "files-toolbar");
   const badge = node("span", "files-scope");
@@ -41,7 +43,7 @@ export function createFilesPanel({request, node, icon, button, project, initialW
   element.append(toolbar, crumbs, panes);
 
   // A new listing removes all rows and invalidates any preview from the old one.
-  let generation = 0, scope = initialWorktree, directory = "", selected = "";
+  let generation = 0, scope = initialWorktree, directory = "", selected = "", selectedLine = null;
   const files = new Map();
 
   function renderPath() {
@@ -92,17 +94,102 @@ export function createFilesPanel({request, node, icon, button, project, initialW
     body.replaceChildren(line);
   }
 
-  async function showFile(path) {
+  function modes(label, first, second, select, initial = false) {
+    const group = node("div", "files-modes");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", label);
+    const left = button(first, () => choose(false)), right = button(second, () => choose(true));
+    function choose(alternate) {
+      left.setAttribute("aria-pressed", String(!alternate));
+      right.setAttribute("aria-pressed", String(alternate));
+      select(alternate);
+    }
+    group.append(left, right);
+    details.append(group);
+    choose(initial);
+  }
+
+  function imageUrl(path) {
+    // JSON requests are prefixed by request(). Browser image loads bypass it.
+    const prefix = apiPrefix();
+    if (prefix !== "" && !/^\/(?!\/)[^\\\s?#]+$/.test(prefix)) return null;
+    return `${prefix}/api/projects/${project.id}/file-raw?${query(path)}`;
+  }
+
+  function showImage(path) {
+    const src = imageUrl(path);
+    if (!src) return message("Image preview unavailable.", true);
+    const viewport = node("div", "files-image");
+    viewport.tabIndex = 0;
+    const img = node("img");
+    img.alt = img.title = path;
+    const dimensions = node("span");
+    img.onload = () => {
+      dimensions.textContent = `${img.naturalWidth} × ${img.naturalHeight} px`;
+    };
+    img.onerror = () => viewport.replaceChildren(node("p", "error", "Image preview unavailable."));
+    const open = node("a", "files-open-image", "Open image");
+    open.href = img.src = src;
+    open.target = "_blank";
+    open.rel = "noopener noreferrer";
+    open.title = path;
+    viewport.append(img);
+    body.replaceChildren(viewport);
+    details.append(dimensions);
+    modes("Image zoom", "Fit", "100%", full => {
+      viewport.className = full ? "files-image" : "files-image files-fit";
+    });
+    details.append(open);
+  }
+
+  function showSource(content, line) {
+    const pre = node("pre");
+    pre.tabIndex = 0;
+    let mark;
+    if (line) {
+      // Preserve the original separators and use only three nodes even for long previews.
+      const parts = content.split(/(\r\n?|\n)/);
+      const index = (line - 1) * 2;
+      if (index < parts.length && (parts[index] || index < parts.length - 1)) {
+        mark = node("mark", "files-line", parts[index]);
+        mark.title = `Line ${line}`;
+        pre.append(node("span", "", parts.slice(0, index).join("")), mark,
+          node("span", "", parts.slice(index + 1).join("")));
+      }
+    }
+    if (!mark) pre.textContent = content;
+    body.replaceChildren(pre);
+    mark?.scrollIntoView?.({block: "center", inline: "nearest"});
+  }
+
+  function showText(path, content, line) {
+    if (!/\.(md|markdown)$/i.test(path)) return showSource(content, line);
+    modes("Markdown view", "Rendered", "Raw", raw => {
+      if (raw) return showSource(content, line);
+      const article = renderMarkdown(content, {
+        node, currentPath: path, resolveImageUrl: imageUrl,
+        onOpenFile: target => openPath(target.path, scope, {line: target.line}),
+      });
+      article.tabIndex = 0;
+      body.replaceChildren(article);
+    }, line !== null);
+  }
+
+  async function showFile(path, line = null) {
     const version = ++generation;
     files.get(selected)?.removeAttribute("aria-current");
     selected = path;
+    selectedLine = line;
     files.get(path)?.setAttribute("aria-current", "true");
-    details.replaceChildren(node("code", "files-path", path));
+    const name = node("code", "files-path", path);
+    name.title = path;
+    details.replaceChildren(name);
     message("Loading preview…");
     try {
       const data = await request(`/api/projects/${project.id}/file-preview?${query(path)}`);
       if (version !== generation) return;
       details.append(node("span", "", fileSize(data.size)));
+      if (data.image === true) return showImage(path);
       let truncated = data.truncated;
       if (data.binary) {
         message("Binary file — preview unavailable");
@@ -111,9 +198,10 @@ export function createFilesPanel({request, node, icon, button, project, initialW
         const {read} = new TextEncoder().encodeInto(data.content, new Uint8Array(65536));
         truncated = truncated || read < data.content.length;
         details.append(node("span", "", `${data.lines} line${data.lines === 1 ? "" : "s"}`));
-        const pre = node("pre", "", data.content.slice(0, read));
-        pre.tabIndex = 0;
-        body.replaceChildren(pre);
+        const outside = line > data.lines;
+        if (line) details.append(node("span", "files-line-number",
+          outside ? `Line ${line} outside preview` : `Line ${line}`));
+        showText(path, data.content.slice(0, read), outside ? null : line);
       }
       if (truncated) details.append(node("span", "files-truncated", "Truncated"));
     } catch (error) {
@@ -123,10 +211,11 @@ export function createFilesPanel({request, node, icon, button, project, initialW
     }
   }
 
-  async function list(path, file = "") {
+  async function list(path, file = "", line = null) {
     const version = ++generation;
     directory = path;
     selected = file;
+    selectedLine = line;
     renderPath();
     files.clear();
     rows.replaceChildren();
@@ -151,7 +240,7 @@ export function createFilesPanel({request, node, icon, button, project, initialW
         const entry = data.entries.find(item => item.path === file);
         // Explicit jumps can refer to a hidden file or one beyond the listing limit.
         if (entry?.kind === "file" || (!entry && (data.truncated || file.split("/").pop().startsWith(".")))) {
-          return showFile(file);
+          return showFile(file, line);
         }
         selected = "";
         message("File preview unavailable.", true);
@@ -161,23 +250,24 @@ export function createFilesPanel({request, node, icon, button, project, initialW
       // openPath can receive a file without a preceding listing. The workspace
       // client forwards the daemon's directory error as a plain Error.
       if (path && !file && error?.message === "Expected a directory without symlinks.") {
-        return list(path.split("/").slice(0, -1).join("/"), path);
+        return list(path.split("/").slice(0, -1).join("/"), path, line);
       }
       status.textContent = "Directory unavailable. Refresh to retry.";
     }
   }
 
   function refresh() {
-    return list(directory, selected);
+    return list(directory, selected, selectedLine);
   }
 
-  function openPath(relPath = "", worktree = initialWorktree) {
+  function openPath(relPath = "", worktree = initialWorktree, {line = null} = {}) {
+    if (!Number.isSafeInteger(line) || line < 1) line = null;
     if (!relPath.startsWith("/")) {
       relPath = relPath.split("/").filter(part => part && part !== ".").join("/");
     }
-    if (worktree === scope && files.has(relPath)) return showFile(relPath);
+    if (worktree === scope && files.has(relPath)) return showFile(relPath, line);
     scope = worktree;
-    return list(relPath);
+    return list(relPath, "", line);
   }
 
   renderPath();

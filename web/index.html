@@ -6,16 +6,11 @@
   <meta name="theme-color" content="#101822">
   <title>Orbit</title>
   <link rel="stylesheet" href="/static/app.css">
-  <link rel="stylesheet" href="/static/panels.css">
   <link rel="stylesheet" href="/static/board_tools.css">
   <link rel="stylesheet" href="/static/deck_ux.css">
   <link rel="stylesheet" href="/static/workspace_ops.css">
-  <link rel="stylesheet" href="/static/search_ui.css">
-  <link rel="stylesheet" href="/static/portable_ui.css">
-  <link rel="stylesheet" href="/static/fleet_ui.css">
   <link rel="stylesheet" href="/static/host_switcher.css">
-  <link rel="stylesheet" href="/static/settings_ui.css">
-  <link rel="stylesheet" href="/static/files_ui.css">
+  <link rel="stylesheet" href="/static/ops_hub.css">
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
@@ -76,12 +71,8 @@
         <button data-view="grid" aria-label="Grid" title="Grid" aria-pressed="false"><svg><use href="#grid"/></svg><span>Grid</span></button>
         <button data-view="split" aria-label="Coordinator Split" title="Coordinator Split" aria-pressed="false"><svg><use href="#split"/></svg><span>Coordinator Split</span></button>
       </div>
-      <button id="lan-status" disabled><svg><use href="#monitor"/></svg><span>LAN</span></button>
-      <button id="forgejo" disabled><svg><use href="#network"/></svg><span>Forgejo</span></button>
-      <button id="search-all" disabled><svg><use href="#search"/></svg><span>Search</span></button>
-      <button id="doctor" disabled><svg><use href="#board"/></svg><span>Doctor</span></button>
-      <button id="portable" disabled><svg><use href="#collect"/></svg><span>Backup</span></button>
-      <button id="fleet" disabled><svg><use href="#network"/></svg><span>Fleet</span></button>
+      <button id="search-all" title="Search workspace" disabled><svg><use href="#search"/></svg><span>Search</span></button>
+      <button id="ops-hub" title="Operations (Fleet, LAN, Forge, Doctor, Backup)" disabled><svg><use href="#network"/></svg><span>Ops</span></button>
       <button id="account" disabled><svg><use href="#user"/></svg><span>Accounts</span><b></b></button>
       <button id="host" disabled><svg><use href="#monitor"/></svg><span>Orbit</span></button>
     </header>

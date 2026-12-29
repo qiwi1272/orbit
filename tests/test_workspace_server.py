@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -56,6 +57,18 @@ UPGRADE = {
 
 
 class WorkspaceHelpers(unittest.TestCase):
+    def test_static_tls_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            web = Path(tmp)
+            (web / "index.html").write_bytes(b"index")
+            for value, status in (("", b"200 OK"), ("*", b"304 Not Modified")):
+                with self.subTest(status=status):
+                    reply = workspace._asset(web, "/", if_none_match=value, tls=True)
+                    head, body = reply.split(b"\r\n\r\n", 1)
+                    self.assertEqual(head.split(b"\r\n", 1)[0], b"HTTP/1.1 " + status)
+                    self.assertIn(b"Strict-Transport-Security: max-age=31536000", head)
+                    self.assertEqual(body, b"" if value else b"index")
+
     def test_loopback_validation(self):
         for url in ("http://127.0.0.1:4780", "https://[::1]:4780/", "http://LOCALHOST/base"):
             self.assertTrue(workspace.is_loopback_url(url), url)
@@ -139,9 +152,35 @@ class DaemonHandler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", "first=; Max-Age=0; Path=/; HttpOnly")
             self.end_headers()
             return
+        elif self.path == "/api/projects/1/file-raw":
+            data = b"\x89PNG\r\n\x1a\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Disposition", "inline")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            self.send_header("Cache-Control", "public, max-age=60")
+            self.send_header("ETag", '"raw"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        elif self.path == "/api/projects/1/file-raw-bad-csp":
+            data = b"\x89PNG\r\n\x1a\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Disposition", "inline")
+            self.send_header("Content-Security-Policy", "default-src *")
+            self.send_header("Content-Security-Policy", "script-src 'unsafe-inline'")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         elif self.path == "/api/health":
             self.send_response(self.server.health_status)
             self.send_header("Connection", "close")
+            # The workspace must discard upstream caching directives.
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("ETag", '"upstream"')
         else:
             self.send_response(200)
             self.send_header("Set-Cookie", "first=a; Path=/; HttpOnly; SameSite=Strict")
@@ -149,8 +188,13 @@ class DaemonHandler(BaseHTTPRequestHandler):
         data = json.dumps({"daemon_id": self.server.daemon_id, "session_id": 1}).encode()
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except BrokenPipeError:
+            # The workspace closes the slow request before this delayed reply.
+            if self.path != "/api/groups/1/slow":
+                raise
 
     do_POST = do_PATCH = do_DELETE = do_GET
 
@@ -210,6 +254,18 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(code, status if isinstance(status, tuple) else (status,), (method, path))
         return json.loads(data) if self.headers.get_content_type() == "application/json" else data
 
+    def assert_static_headers(self, etag):
+        self.assertEqual(self.headers.get_all("ETag"), [etag])
+        self.assertEqual(self.headers.get_all("Cache-Control"), ["private, no-cache"])
+        self.assertEqual(self.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(self.headers["X-Frame-Options"], "DENY")
+        self.assertIn("default-src 'self'", self.headers["Content-Security-Policy"])
+        self.assertNotIn("Strict-Transport-Security", self.headers)
+
+    def assert_no_store(self):
+        self.assertEqual(self.headers.get_all("Cache-Control"), ["no-store"])
+        self.assertNotIn("ETag", self.headers)
+
     async def test_static_containment_and_headers(self):
         await self.start()
         (self.web / "index.html").write_bytes(b"index")
@@ -221,14 +277,46 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         (self.web / "link.js").symlink_to(outside)
         (self.web / "alias").symlink_to(self.web.parent, target_is_directory=True)
         for path, data in (("/", b"index"), ("/static/app.js?v=1", b"app"), ("/vendor/xterm.js", b"vendor")):
-            self.assertEqual(await self.request(path), data)
-            self.assertEqual(self.headers["X-Content-Type-Options"], "nosniff")
-            self.assertEqual(self.headers["X-Frame-Options"], "DENY")
-            self.assertEqual(self.headers["Cache-Control"], "no-store")
+            with self.subTest(path=path):
+                etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+                self.assertEqual(await self.request(path), data)
+                self.assert_static_headers(etag)
+                csp = self.headers["Content-Security-Policy"]
+                self.assertEqual(await self.request(path, 304, **{"If-None-Match": etag}), b"")
+                self.assert_static_headers(etag)
+                self.assertEqual(self.headers["Content-Security-Policy"], csp)
+                self.assertNotIn("Content-Type", self.headers)
+                self.assertEqual(self.headers.get("Content-Length", "0"), "0")
         for path in ("/static/../outside.js", "/static/%2e%2e/outside.js", "/vendor/../index.html",
                      "/static/link.js", "/static/alias/outside.js"):
             with self.subTest(path=path):
-                await self.request(path, (400, 403, 404))
+                await self.request(path, (400, 403, 404), **{"If-None-Match": "*"})
+                self.assert_no_store()
+
+    async def test_static_revalidation_uses_current_contents(self):
+        await self.start()
+        asset = self.web / "app.js"
+        asset.write_bytes(b"old")
+        path = "/static/app.js"
+        await self.request(path)
+        etag = self.headers["ETag"]
+        for value in (f"W/{etag}", f'"other", {etag}, "last"', f'"other",\tW/{etag}', "*"):
+            with self.subTest(value=value):
+                self.assertEqual(await self.request(path, 304, **{"If-None-Match": value}), b"")
+                self.assert_static_headers(etag)
+        asset.write_bytes(b"new")
+        self.assertEqual(await self.request(path, **{"If-None-Match": f'"a,*,b", {etag}'}), b"new")
+        self.assert_static_headers(f'"{hashlib.sha256(b"new").hexdigest()[:16]}"')
+
+    async def test_api_and_errors_never_cache(self):
+        await self.start()
+        self.dev.health_status = 503
+        for path, status in (("/workspace/config", 200), ("/d/local/api/health", 200),
+                             ("/d/dev/api/health", 503), ("/d/dev/api/sessions/1", 200),
+                             ("/api/health", 404), ("/static/missing.js", 404)):
+            with self.subTest(path=path):
+                await self.request(path, status, **{"If-None-Match": "*"})
+                self.assert_no_store()
 
     async def test_config_and_probes(self):
         fetch = Mock()
@@ -237,7 +325,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         fetch.side_effect = lambda url, timeout: (
             503 if url == urls["offline"] + "/api/health" else 200, '{"daemon_id":"probe-id"}')
         config = await self.request("/workspace/config")
-        self.assertEqual(config["version"], "0.16.1")
+        self.assertEqual(config["version"], "0.17.0")
         fetch.assert_not_called()
         hosts = await self.request("/workspace/hosts")
         self.assertCountEqual([call.args[0] for call in fetch.call_args_list],
@@ -270,6 +358,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.local.requests), 1)
         self.assertEqual(len(self.dev.requests), 1)
         self.assertEqual(await self.request("/d/dev/api/auth/logout", 204, method="POST"), b"")
+        self.assert_no_store()
         self.assertEqual(self.headers["Set-Cookie"], "first=; Max-Age=0; Path=/d/dev/; HttpOnly")
 
     async def test_mutation_origin_and_forwarded_headers(self):
@@ -355,12 +444,32 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         batch = await self.request("/d/dev/api/groups/1/batch", 200, method="POST", body=b"{}")
         self.assertEqual(batch["daemon_id"], self.dev.daemon_id)
         await self.request("/d/dev/api/groups/1/slow", 502, method="POST", body=b"{}")
+        self.assert_no_store()
 
     async def test_proxy_does_not_follow_redirect(self):
         await self.start()
         await self.request("/d/dev/api/redirect", 302)
         self.assertNotIn("Location", self.headers)
         self.assertEqual([r[1] for r in self.dev.requests], ["/api/redirect"])
+
+    async def test_file_raw_csp_passthrough_and_filtering(self):
+        await self.start()
+        body = await self.request("/d/dev/api/projects/1/file-raw", 200)
+        self.assertEqual(body, b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(self.headers.get_all("Content-Security-Policy"), ["default-src 'none'"])
+        self.assertEqual(self.headers.get("Content-Disposition"), "inline")
+        self.assertEqual(self.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(self.headers.get("X-Frame-Options"), "DENY")
+        self.assert_no_store()
+        self.assertNotIn("ETag", self.headers)
+
+        bad_body = await self.request("/d/dev/api/projects/1/file-raw-bad-csp", 200)
+        self.assertEqual(bad_body, b"\x89PNG\r\n\x1a\n")
+        csps = self.headers.get_all("Content-Security-Policy")
+        self.assertEqual(len(csps), 1)
+        self.assertNotEqual(csps[0], "default-src *")
+        self.assertNotIn("script-src 'unsafe-inline'", csps[0])
+        self.assert_no_store()
 
     async def test_body_limits(self):
         await self.start()

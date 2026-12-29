@@ -137,7 +137,7 @@ def export_bundle(
                "conversations": include_conversations}
     for flag in (*enabled.values(), include_host_paths):
         store._validate_bool(flag, "export option")
-    bundle = {"schema": SCHEMA_VERSION, "exported_at": int(time.time()), "orbit_version": "0.16.1"}
+    bundle = {"schema": SCHEMA_VERSION, "exported_at": int(time.time()), "orbit_version": "0.17.0"}
     with _savepoint(db):
         bundle["preferences"] = _preferences(db, include_host_paths)
         for section, fields in _FIELDS.items():

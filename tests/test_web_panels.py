@@ -10,6 +10,14 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 NODE = shutil.which(os.environ.get("NODE", "node"))
+NODE_ENV = os.environ.copy()
+if not NODE and "NODE" not in os.environ:
+    # Use VSCodium's bundled Node without opening the editor.
+    codium = Path(shutil.which("codium") or "/usr/share/codium/bin/codium").resolve()
+    binary = codium.parent.parent / "codium"
+    if binary.is_file() and os.access(binary, os.X_OK):
+        NODE = str(binary)
+        NODE_ENV["ELECTRON_RUN_AS_NODE"] = "1"
 
 
 class WebPanelTests(unittest.TestCase):
@@ -22,20 +30,28 @@ class WebPanelTests(unittest.TestCase):
 
     @unittest.skipUnless(NODE, "Node.js is unavailable")
     def test_javascript_syntax(self):
-        result = subprocess.run([NODE, "--check", "web/panels.js"], cwd=ROOT,
-                                capture_output=True, text=True)
+        result = subprocess.run([NODE, "--check", "web/panels.js"], cwd=ROOT, env=NODE_ENV,
+                                capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_no_html_injection_sinks(self):
-        source = (WEB / "panels.js").read_text(encoding="utf-8")
-        self.assertNotRegex(source, r"""\b(?:innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment|srcdoc|"""
-                                    r"""document\s*(?:\??\.\s*|\[\s*['"])write(?:ln)?)\b""")
+        for name in ("panels.js", "panels.css"):
+            with self.subTest(asset=name):
+                source = (WEB / name).read_text(encoding="utf-8")
+                self.assertNotRegex(source, r"(?i)\b(?:innerHTML|outerHTML|insertAdjacentHTML|"
+                                            r"createContextualFragment|srcdoc|"
+                                            r"""document\s*(?:\??\.\s*|\[\s*['"])write(?:ln)?)\b""")
 
     def test_no_external_urls(self):
         for name in ("panels.js", "panels.css"):
             with self.subTest(asset=name):
                 source = (WEB / name).read_text(encoding="utf-8")
                 self.assertNotRegex(source, r"(?i)\b(?:https?|wss?|ftp):|//[^\s/]|@import\b")
+
+    def test_inspection_heading_preserves_displayed_ref_case(self):
+        # The DOM harness sees textContent before the panel's uppercase styling.
+        css = (WEB / "panels.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.panel-inspection\s+\.panel-list\s+h4\s*\{[^}]*text-transform:\s*none\b")
 
     def test_exports(self):
         source = (WEB / "panels.js").read_text(encoding="utf-8")
@@ -118,7 +134,7 @@ class WebPanelTests(unittest.TestCase):
             };
         """
         result = subprocess.run([NODE, "--input-type=module"], input=harness + script,
-                                cwd=ROOT, capture_output=True, text=True, timeout=15)
+                                cwd=ROOT, env=NODE_ENV, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(NODE, "Node.js is unavailable")
@@ -323,6 +339,33 @@ class WebPanelTests(unittest.TestCase):
             assert.ok(text(element).includes("Git remotes unavailable."));
             assert.ok(!text(element).includes("Fix <script>"));
             assert.ok(!action(element, "Reset").hidden);
+        """)
+
+    @unittest.skipUnless(NODE, "Node.js is unavailable")
+    def test_inspection_shortens_only_sha_base_refs_and_keeps_full_tooltip(self):
+        self.run_panel(r"""
+            const {element, refresh} = createWorktreesPanel({
+              ...helpers, project: {id: 8, name: "tools"}, writable: () => false
+            });
+            response = {worktrees: [{name: "worker", ahead: 1, dirty: false}]};
+            await refresh();
+            const inspect = action(element, "Inspect");
+            const commits = [{short_sha: "abcd1234", subject: "Change"}];
+            for (const [base_ref, short] of [
+              ["47203f22" + "abcdef01".repeat(4), "47203f22"],
+              ["ABCDEF123456", "ABCDEF12"],
+              ["01234567".repeat(8), "01234567"],
+              ["main"], ["feature/0123456789ab"], ["abcdef12345"], ["a".repeat(65)], ["fix/<img>"]
+            ]) {
+              response = {worktree: {base_ref, commits, dirty: false, patch: ""}};
+              await inspect.onclick();
+              const heading = find(element, "h4");
+              assert.equal(text(heading), `Commits ahead of ${short ?? base_ref} · 1`, base_ref);
+              assert.equal(heading.title, base_ref);
+              assert.equal(find(element, "img"), undefined);
+              await inspect.onclick();
+              assert.equal(find(element, "h4"), undefined);
+            }
         """)
 
     @unittest.skipUnless(NODE, "Node.js is unavailable")

@@ -143,8 +143,9 @@ def open_directory(file: Path | str) -> Iterator[sqlite3.Connection]:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not path.exists():
         path.touch(mode=0o600, exist_ok=True)
-    with closing(sqlite3.connect(path, timeout=0.4)) as db:
+    with closing(sqlite3.connect(path)) as db:
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout=5000")
         db.execute("PRAGMA secure_delete=ON")
         db.execute("PRAGMA foreign_keys=ON")
         with db:

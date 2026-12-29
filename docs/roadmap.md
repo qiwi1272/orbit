@@ -1,6 +1,6 @@
 # Road to v1
 
-## Available in Orbit 0.16.1
+## Available in Orbit 0.17.0
 
 Start with [a local shell](../README.md#try-workspace). The daemon runs
 terminals where the project lives. Add the standalone Workspace to

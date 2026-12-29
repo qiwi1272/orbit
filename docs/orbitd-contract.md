@@ -1,7 +1,7 @@
-# Orbit Daemon (`orbitd`) Interface Contract — 0.16.1
+# Orbit Daemon (`orbitd`) Interface Contract — 0.17.0
 
 This contract defines the HTTP routes, JSON fields, WebSocket framing,
-authentication headers and cookies, and `SessionBackend` methods for Orbit 0.16.1.
+authentication headers and cookies, and `SessionBackend` methods for Orbit 0.17.0.
 
 ---
 
@@ -26,7 +26,7 @@ authentication headers and cookies, and `SessionBackend` methods for Orbit 0.16.
 
 ## 2. Database & Harness Layer
 
-Storage lives in `~/.orbit-agy/accounts.sqlite3` (`0700` dir, `0600` file, `PRAGMA secure_delete=ON`, `PRAGMA foreign_keys=ON`) managed exclusively via `orbit_lib/orbit_db.py`.
+Storage lives in `~/.orbit-agy/accounts.sqlite3` (`0700` dir, `0600` file, `PRAGMA secure_delete=ON`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000`) managed exclusively via `orbit_lib/orbit_db.py`.
 
 ### Enums (`orbit_lib/orbit_db.py`)
 - `HARNESSES`: `("agy", "codex", "shell")`
@@ -206,6 +206,8 @@ Content-Security-Policy: default-src 'self'; connect-src 'self' ws: wss:; img-sr
 Strict-Transport-Security: max-age=31536000
 ```
 
+`GET /api/projects/<id>/file-raw` overrides CSP to `Content-Security-Policy: default-src 'none'` (preserved through `orbit_workspace.py`). All `/api/*` responses carry `Cache-Control: no-store`, while static assets carry `Cache-Control: private, no-cache` with a strong SHA-256 `ETag`.
+
 ### Authentication Rules
 
 - Use the TCP peer address, ignoring forwarding headers. Normalize IPv4-mapped IPv6 to IPv4 before loopback checks, rate limiting and session matching. Only normalized `127.0.0.1` and `::1` count as loopback.
@@ -277,7 +279,7 @@ All JSON bodies use `Content-Type: application/json; charset=utf-8`. The request
   - Response `200`:
     ```json
     {
-      "version": "0.16.1",
+      "version": "0.17.0",
       "daemon_id": "0123456789abcdef0123456789abcdef",
       "bind_mode": "loopback",
       "auth_required": false,
@@ -560,7 +562,7 @@ If the connection role is `"observer"`, incoming binary input frames and `resize
 
 ## 7. `orbit-ctl` CLI Contract
 
-Orbit 0.16.1 offers 33 top-level `orbit-ctl` CLI verbs. `orbit_ctl.py` supports
+Orbit 0.17.0 offers 33 top-level `orbit-ctl` CLI verbs. `orbit_ctl.py` supports
 `python3 -I` and exposes selected REST operations for `agy`, `codex` and
 `shell` groups. To run a structured batch, use **Batch** in
 Workspace or `POST /api/groups/<id>/batch`. There is no standalone
@@ -599,6 +601,7 @@ All subcommands support `--json` for machine-readable stdout.
 - `GET /` → serves `web/index.html`
 - `GET /static/<path>` → serves files from `web/` (strict `Path.resolve()` containment check; reject `..`, symlinks escaping `web/`, and dotfiles)
 - `GET /vendor/<path>` → serves files from `web/vendor/` (same containment checks; vendored `xterm.js` + `@xterm/addon-fit` CSS/JS, zero external CDN URLs)
+- Static assets include strong SHA-256 `ETag` headers and `Cache-Control: private, no-cache`; matching `If-None-Match` requests return `304 Not Modified` with CSP, HSTS (when TLS), `X-Frame-Options`, and `X-Content-Type-Options` preserved. `orbitd.py` maintains a bounded, `O_NOFOLLOW`-verified in-memory static cache.
 - Browser clients use `ws://` on HTTP and `wss://` on HTTPS (`location.protocol === "https:"`), connecting to `/ws/sessions/<id>`.
 - Handle `401` by showing the LAN pairing token prompt (`POST /api/auth/pair`).
 - Respect `role === "observer"` from `/api/auth/me` and WS `state` frames by disabling input/mutation controls in the UI.
@@ -726,8 +729,17 @@ of the redacted preview. A NUL byte in the sampled data sets `binary` to
 
 ```text
 {"project_id": int, "worktree": str|null, "path": str, "size": int,
- "binary": bool, "truncated": bool, "lines": int, "content": str|null}
+ "binary": bool, "image": bool, "truncated": bool, "lines": int, "content": str|null}
 ```
+
+**`GET /api/projects/<id>/file-raw`** accepts `?path=REL&worktree=NAME`.
+Strictly allowlisted for raster images (`.png`, `.jpg`, `.jpeg`, `.webp`,
+`.gif` up to `8 MiB`; `.svg`, `.html`, `.pdf`, and sensitive files are
+rejected). Verifies magic bytes match the file extension on an `O_NOFOLLOW`
+pinned descriptor. Blocked (`403`) for worker tokens. Returns raw image bytes
+with `Content-Type: image/...`, `Content-Disposition: inline`,
+`Content-Security-Policy: default-src 'none'`, `X-Content-Type-Options: nosniff`,
+and `Cache-Control: no-store`.
 
 ### Opt-in cloud-batch provider (Wave 15 / 0.16.1)
 

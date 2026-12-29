@@ -21,6 +21,7 @@ class OrbitDbTests(unittest.TestCase):
         with db_store.open_directory(self.db_path) as db:
             self.assertEqual(self.db_path.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(self.db_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
             self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             self.assertEqual(db.execute("PRAGMA secure_delete").fetchone()[0], 1)
             tables = {

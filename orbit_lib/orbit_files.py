@@ -43,6 +43,12 @@ batch = sibling("orbit_batch")
 DEFAULT_MAX_ENTRIES = 200
 DEFAULT_MAX_PREVIEW_BYTES = 65536
 DEFAULT_MAX_PREVIEW_LINES = 400
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+IMAGE_MEDIA_TYPES = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".webp": "image/webp", ".gif": "image/gif",
+}
+_IMAGE_HEADER_BYTES = 12  # WebP has the longest signature.
 _SENSITIVE = {".env", "id_rsa", "id_ed25519", "credentials.json",
               "gcp-sa.json", "google.env", ".git-credentials"}
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".token")
@@ -221,20 +227,20 @@ def list_directory(
     return {"root": str(base), "path": normalized, "entries": rows, "truncated": truncated}
 
 
-def read_file_preview(
-    root: Path | str, rel_path: str, *, max_bytes: int = DEFAULT_MAX_PREVIEW_BYTES,
-    max_lines: int = DEFAULT_MAX_PREVIEW_LINES, redact: bool = True,
-) -> dict:
-    """Preview a regular file, bounding input before decoding and masking values."""
-    _limit("max_bytes", max_bytes)
-    _limit("max_lines", max_lines)
-    if type(redact) is not bool:
-        raise ValueError("redact must be a boolean.")
+def _preview_path(rel_path: str) -> tuple[Path, str | None]:
     path = _relative(rel_path)
     name = path.name.casefold()
-    if name in _SENSITIVE or name.startswith(".env.") or name.endswith(_SENSITIVE_SUFFIXES):
+    media_type = IMAGE_MEDIA_TYPES.get(path.suffix.lower())
+    # Block all .env* images while preserving text previews such as .environment.
+    env_prefix = ".env" if media_type else ".env."
+    if name in _SENSITIVE or name.startswith(env_prefix) or name.endswith(_SENSITIVE_SUFFIXES):
         raise PermissionError("Sensitive file preview blocked.")
+    return path, media_type
 
+
+@contextmanager
+def _regular_file(root: Path | str, path: Path):
+    """Open the inspected regular file relative to its pinned parent."""
     with _target(root, path) as (_, parent, before):
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("Expected a regular file.")
@@ -248,10 +254,68 @@ def read_file_preview(
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or not os.path.samestat(before, info):
                 raise ValueError("Expected an unchanged regular file.")
-            data = os.read(fd, min(max_bytes, info.st_size))
+            yield fd, info
         finally:
             os.close(fd)
 
+
+def _matches_image(data: bytes, media_type: str | None) -> bool:
+    if media_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if media_type == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if media_type == "image/webp":
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if media_type == "image/gif":
+        return data[:6] in (b"GIF87a", b"GIF89a")
+    return False
+
+
+def read_file_image(
+    root: Path | str, rel_path: str, *, max_bytes: int = MAX_IMAGE_BYTES,
+) -> dict:
+    """Read a bounded raster image whose signature matches its extension."""
+    _limit("max_bytes", max_bytes)
+    max_bytes = min(max_bytes, MAX_IMAGE_BYTES)
+    path, media_type = _preview_path(rel_path)
+    if media_type is None:
+        raise ValueError("Unsupported or invalid image file.")
+    with _regular_file(root, path) as (fd, info):
+        if info.st_size > max_bytes:
+            raise ValueError("Image exceeds the size limit.")
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) != info.st_size:
+            raise ValueError("Image size changed during read.")
+    if not _matches_image(data, media_type):
+        raise ValueError("Unsupported or invalid image file.")
+    return {"path": str(path), "size": info.st_size, "media_type": media_type, "data": data}
+
+
+def read_file_preview(
+    root: Path | str, rel_path: str, *, max_bytes: int = DEFAULT_MAX_PREVIEW_BYTES,
+    max_lines: int = DEFAULT_MAX_PREVIEW_LINES, redact: bool = True,
+) -> dict:
+    """Preview a regular file, bounding input before decoding and masking values."""
+    _limit("max_bytes", max_bytes)
+    _limit("max_lines", max_lines)
+    if type(redact) is not bool:
+        raise ValueError("redact must be a boolean.")
+    path, media_type = _preview_path(rel_path)
+    with _regular_file(root, path) as (fd, info):
+        # A small text preview budget must not truncate the image signature.
+        limit = max(max_bytes, _IMAGE_HEADER_BYTES) if media_type else max_bytes
+        data = os.read(fd, min(limit, info.st_size))
+
+    image = info.st_size <= MAX_IMAGE_BYTES and _matches_image(data, media_type)
+    data = data[:max_bytes]
     truncated = len(data) < info.st_size
     binary = b"\0" in data
     content = None
@@ -269,6 +333,6 @@ def read_file_preview(
         if len(encoded) > max_bytes:
             content = encoded[:max_bytes].decode("utf-8", errors="ignore")
             truncated = True
-    return {"path": str(path), "size": info.st_size, "binary": binary,
+    return {"path": str(path), "size": info.st_size, "binary": binary, "image": image,
             "truncated": truncated, "lines": len(content.splitlines()) if content else 0,
             "content": content}

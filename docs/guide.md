@@ -1,4 +1,4 @@
-# Orbit 0.16.1 for Linux
+# Orbit 0.17.0 for Linux
 
 Start with [a local shell](../README.md#try-workspace) on Linux with
 Python 3.9 or later. All four [runtimes](runtimes.md) use the Python
@@ -96,7 +96,7 @@ Check the [service boundaries](terms.md) before connecting an agent.
 
 ### Shared servers
 
-Open **Fleet** on the project host to see the Codex and AGY background
+Open **Ops → Fleet** on the project host to see the Codex and AGY background
 servers, active sessions, warnings and estimated worker capacity. A
 controller can start a stopped server here. From a terminal, inspect
 first with `python3 -I orbit_ctl.py shared`. Add `--start codex` or
@@ -121,7 +121,7 @@ Each worker still has the filesystem permissions of the daemon user.
 
 ![Worktrees showing the one-line distance filter change and its patch preview](worktrees.png)
 
-In **Worktrees**, find the worker's session and select **Inspect**. Expand
+In **Repo → Worktrees**, find the worker's session and select **Inspect**. Expand
 **Patch preview**. Here, `orbit/2` is **0 ahead** and **Dirty**. The
 worker changed `km < limit` to `km <= limit` without committing yet.
 The commit count alone would miss this change.
@@ -136,7 +136,7 @@ cleanup before removing them.
 ### Browse files
 
 Choose **Files** beside the project name to browse its root. To read a
-worker's copy of `trails.py`, choose **Worktrees**, then **Files** on that
+worker's copy of `trails.py`, choose **Repo → Worktrees**, then **Files** on that
 worker's card. Check the scope badge before opening the file. Use the
 breadcrumbs to go back up and **Show hidden** to include dotfiles.
 
@@ -145,6 +145,15 @@ apply redaction and stop at 64 KiB or 400 lines by default. A **Truncated**
 badge means there is more to read. Binary content and sensitive filenames
 such as `.env` have no preview. Orbit never follows symlinks in the browser.
 Review text before sharing it, since redaction can miss sensitive values.
+
+Markdown files open in a pure-DOM `Rendered | Raw` viewer (`web/md_viewer.js`)
+that strips HTML comments, renders raw HTML as literal text, and blocks
+external URLs and sensitive paths. Supported raster images (`PNG`, `JPEG`,
+`WEBP`, `GIF`, up to `8 MiB`, no `SVG`) preview inline with zoom controls and
+an `Open` link backed by `GET /api/projects/<id>/file-raw` with
+`Content-Security-Policy: default-src 'none'`. In terminals, `Ctrl+Click`
+(`Cmd+Click` on macOS) opens safe in-project file paths in **Files**; plain
+clicks, text selection, and OSC-8 hyperlinks stay untouched.
 
 For the same review from a terminal, substitute your project ID and the
 worktree name from `orbit-ctl worktrees --project 1`.
@@ -156,7 +165,7 @@ orbit-ctl files preview trails.py --project 1 --worktree worker-1
 
 ### Compare Git remotes
 
-Choose **Git** beside the project name. **Git Remotes** displays the
+Choose **Repo → Git remotes** beside the project name. **Git Remotes** displays the
 project's current branch, redacted fetch and push URLs and a comparison
 with its upstream. Select a **Remote**, enter a **Branch** and choose
 **Inspect** to compare `HEAD` with a different tracking branch. **Reset**
@@ -324,7 +333,7 @@ in an authorized Orbit session on that host.
 
 ### Monitor the fleet
 
-Open **Fleet** or run `orbit-ctl fleet` to compare daemon availability and
+Open **Ops → Fleet** or run `orbit-ctl fleet` to compare daemon availability and
 active session counts. Use `orbit-ctl capabilities` for the selected
 daemon's ID, version, role and supported features.
 
@@ -337,7 +346,7 @@ on loopback and use SSH to view it from another machine.
 
 ## Portable backup and restore
 
-Use **Backup** as a controller to transfer records between daemons.
+Use **Ops → Backup** as a controller to transfer records between daemons.
 The redacted `schema: 1` JSON covers the entire selected daemon, even
 when a group is open. It can contain account emails, project paths,
 preferences, session metadata and board history. Keep it private and
@@ -348,7 +357,7 @@ on the original host.
 
 1. Choose **Export JSON** on the source. Make a separate backup of the
    destination before changing it.
-2. Select the destination host, open **Backup** and choose the source file.
+2. Select the destination host, open **Ops → Backup** and choose the source file.
    Leave **Import mode** at **merge**. Use **Add remap** for any directory
    prefixes that changed. The longest complete directory match wins.
 3. Choose **Preview import**. Review record counts, warnings and missing
@@ -395,7 +404,7 @@ work independently. To enable remote monitoring, open **Settings & Remotes**.
 3. Store a read-only token on the daemon host in `~/.orbit-agy/forgejo.token`
    with mode `0600`. For a different private file, enter its absolute path in
    **Token file path**. Never paste the token into the form.
-4. Choose **Save**, then open **Forgejo** or run `orbit-ctl forgejo --refresh`.
+4. Choose **Save**, then open **Ops → Forge** or run `orbit-ctl forgejo --refresh`.
    Check the default branch and head commit before relying on the CI results.
 
 To override saved values at launch, set the daemon's environment. For a
@@ -408,7 +417,7 @@ python3 -I orbitd.py
 ```
 
 `ORBIT_FORGEJO_PROVIDER` and `ORBIT_FORGEJO_TOKEN_FILE` override the
-provider and file path. The **LAN** panel reads hosts and venues from
+provider and file path. The **Ops → LAN** panel reads hosts and venues from
 `/status.json` under **LAN viewer URL** (default `http://127.0.0.1:8080`,
 overridden by `ORBIT_LAN_VIEWER_URL`). Both panels accept loopback or private
 IPv4 addresses. Prefer loopback or a local tunnel. Enable **Use mullvad-exclude**
@@ -450,9 +459,10 @@ to expire before retrying. Orbit treats IPv4-mapped IPv6 addresses as
 IPv4 and binds each non-loopback browser cookie to the pairing IP. Pair
 again if your device's IP changes.
 
-To sign out all browsers, send `POST /api/auth/revoke-all` as a controller
-over loopback. Orbit closes all non-loopback WebSockets and any WebSockets
-owned by revoked sessions. The coordinator's `local_token`, worker tokens
+To sign out all browsers, choose **Orbit → Revoke all browser sessions**
+(shown when loopback auth is enabled) or send `POST /api/auth/revoke-all` as a
+controller over loopback. Orbit closes all non-loopback WebSockets and any
+WebSockets owned by revoked sessions. The coordinator's `local_token`, worker tokens
 and pairing tokens remain valid. Login and CLI settings remain local to
 the host.
 

@@ -5,6 +5,7 @@ import argparse
 import asyncio
 from collections.abc import Sequence
 from contextlib import ExitStack
+import hashlib
 import http.client
 from http import HTTPStatus
 import importlib.util
@@ -61,7 +62,11 @@ _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 _WEB_ROOT = Path(__file__).resolve().with_name("web")
 _ROUTE = re.compile(r"/d/([^/]+)(/api/.+|/ws/sessions/[0-9]+)")
 _LONG_API = re.compile(r"^/api/groups/[0-9]+/(?:cloud-)?batch$")
-_SECURITY = ("Cache-Control: no-store", "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY")
+_SECURITY = (
+    "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY",
+    "Content-Security-Policy: default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; "
+    "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+)
 
 
 def is_loopback_url(url: str) -> bool:
@@ -116,23 +121,31 @@ def _localhost_health(url, timeout):
         client.close()
 
 
-def _head(status, headers, *, upgrade=False):
+def _head(status, headers, *, upgrade=False, etag=None, tls=False, csp=None):
     try:
         reason = HTTPStatus(status).phrase
     except ValueError:
         reason = ""
     connection = "Upgrade" if upgrade else "close"
-    lines = [f"HTTP/1.1 {status} {reason}", f"Connection: {connection}", *_SECURITY, *headers]
+    security = _SECURITY if csp is None else (*_SECURITY[:-1], f"Content-Security-Policy: {csp}")
+    lines = [f"HTTP/1.1 {status} {reason}", f"Connection: {connection}", *security, *headers]
+    if etag is not None and status in (200, 304):
+        lines.extend(("Cache-Control: private, no-cache", f"ETag: {etag}"))
+    else:
+        lines.append("Cache-Control: no-store")
+    if tls:
+        lines.append("Strict-Transport-Security: max-age=31536000")
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
-def _response(status, body, media="application/json; charset=utf-8"):
+def _response(status, body, media="application/json; charset=utf-8", *, etag=None, tls=False):
     if not isinstance(body, bytes):
         body = json.dumps(body, separators=(",", ":")).encode()
-    return _head(status, [f"Content-Type: {media}", f"Content-Length: {len(body)}"]) + body
+    headers = [f"Content-Type: {media}", f"Content-Length: {len(body)}"]
+    return _head(status, headers, etag=etag, tls=tls) + body
 
 
-def _asset(root, path):
+def _asset(root, path, if_none_match=None, *, tls=False):
     if path == "/":
         name = "index.html"
     elif path.startswith("/static/"):
@@ -159,7 +172,13 @@ def _asset(root, path):
                 data = asset.read()
     except OSError:
         raise _HTTPError(404, "not_found", "Asset not found.") from None
-    return _response(200, data, mimetypes.guess_type(name)[0] or "application/octet-stream")
+    etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+    if if_none_match:
+        tags = (tag.strip().removeprefix("W/") for tag in if_none_match.split(","))
+        if if_none_match == "*" or etag in tags:
+            return _head(304, [], etag=etag, tls=tls)
+    media = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return _response(200, data, media, etag=etag, tls=tls)
 
 
 async def _read_head(reader):
@@ -246,9 +265,12 @@ async def _daemon_reply(reader, host_name, websocket):
         headers.append("Upgrade: websocket")
     length = None
     chunked = False
+    csp = None
     for name, value in fields:
         if name == "set-cookie":
             headers.append("Set-Cookie: " + rewrite_set_cookie_path(value, host_name))
+        elif name == "content-security-policy" and value.strip().lower() == "default-src 'none'":
+            csp = "default-src 'none'"
         elif name == "content-length":
             if length is not None or not re.fullmatch(r"[0-9]{1,16}", value):
                 raise ValueError("Invalid response length.")
@@ -269,7 +291,7 @@ async def _daemon_reply(reader, host_name, websocket):
         headers.append("Transfer-Encoding: chunked")
     elif length is not None:
         headers.append(f"Content-Length: {length}")
-    return _head(status, headers, upgrade=upgrade), length, upgrade
+    return _head(status, headers, upgrade=upgrade, csp=csp), length, upgrade
 
 
 async def _copy(reader, writer, remaining=None):
@@ -380,7 +402,7 @@ class WorkspaceServer:
         if probe:
             rows = await asyncio.gather(*(self._probe(profile) for profile in profiles))
         else:
-            result["version"] = "0.16.1"
+            result["version"] = "0.17.0"
             rows = orbit_lan_viewer.redact_value(list(profiles))
         for profile, row in zip(profiles, rows):
             loopback = is_loopback_url(profile["url"])
@@ -395,7 +417,9 @@ class WorkspaceServer:
         match = _ROUTE.fullmatch(request.path)
         if not match:
             if request.method == "GET":
-                return await asyncio.to_thread(_asset, self.web_root, unquote(request.path))
+                return await asyncio.to_thread(_asset, self.web_root, unquote(request.path),
+                                               request.headers.get("if-none-match"),
+                                               tls=writer.get_extra_info("ssl_object") is not None)
             raise _HTTPError(404, "not_found", "Unknown route.")
         name, path = match.groups()
         websocket = path.startswith("/ws/")

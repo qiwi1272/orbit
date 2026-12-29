@@ -1,4 +1,4 @@
-# Orbit 0.16.1
+# Orbit 0.17.0
 
 Run local terminals, Codex and Antigravity CLI sessions side by side in
 your browser. Give workers separate Git checkouts, review their changes
@@ -50,11 +50,11 @@ Pick `codex` or `agy` for the coordinator and add a **Worker**. In
 Use the **Shared board** to see what came back.
 
 For a Git project, turn on **Isolate workers in Git worktrees** when
-creating the group. Open **Worktrees → Inspect** to review commits and
+creating the group. Open **Repo → Worktrees → Inspect** to review commits and
 local edits. Interactive workers get separate checkouts. Browser batches
 share the project root. All workers run with your Linux permissions.
 
-Open **Fleet** to check [shared Codex and AGY background servers](docs/guide.md#shared-servers)
+Open **Ops → Fleet** to check [shared Codex and AGY background servers](docs/guide.md#shared-servers)
 and estimated worker capacity. For shared Codex sessions, leave **Effort**
 at **Default** and choose a named **Codex profile** (`-p`) if needed.
 
@@ -80,7 +80,7 @@ The panel reads commits, CI checks and open pull requests.
 
 ## Choose where to run Orbit
 
-The quick start uses just the daemon. Orbit 0.16.1 provides four
+The quick start uses just the daemon. Orbit 0.17.0 provides four
 [independent runtime bundles](docs/runtimes.md).
 
 | Runtime | Start with | What it does |
@@ -126,12 +126,12 @@ The guide covers [automatic snapshots](docs/guide.md#optional-account-observatio
 
 Back up [your local data](docs/guide.md#storage-and-verification) privately
 while Orbit is closed. If you're upgrading from 0.15.0 or earlier, extract
-0.16.1 into a **fresh directory**. Old `orbit_*.py` files left at the
+0.17.0 into a **fresh directory**. Old `orbit_*.py` files left at the
 top level can shadow the new modules in `orbit_lib/`.
 
 Keep each bundle together, including `web/` and `skills/` for the daemon
 and standalone Workspace. See the
-[0.16.1 release notes](CHANGELOG.md) before upgrading.
+[0.17.0 release notes](CHANGELOG.md) before upgrading.
 
 ## Toward v1
 

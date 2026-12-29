@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import OrderedDict
 from contextlib import ExitStack, suppress
+import hashlib
 from http import HTTPStatus
 import importlib.util
 import inspect
@@ -18,6 +20,7 @@ import sqlite3
 import ssl
 import stat
 import sys
+import threading
 import time
 from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, unquote
@@ -72,7 +75,7 @@ SHARED_SERVERS = re.compile(r"/api/shared-servers(?:/(start))?")
 FLEET = re.compile(r"/api/fleet")
 WORKTREE = re.compile(r"/api/projects/([0-9]+)/worktrees(?:/([^/]+)(?:/(diff))?)?")
 PROJECT_GIT = re.compile(r"/api/projects/([0-9]+)/git-remotes")
-PROJECT_FILES = re.compile(r"/api/projects/([0-9]+)/(files|file-preview)")
+PROJECT_FILES = re.compile(r"/api/projects/([0-9]+)/(files|file-preview|file-raw)")
 CLOUD_BATCH_STATUS = re.compile(r"/api/cloud-batch/status")
 GROUP_CLOUD_BATCH = re.compile(r"/api/groups/([0-9]+)/cloud-batch")
 WEBSOCKET = re.compile(r"/ws/sessions/([0-9]+)")
@@ -204,18 +207,27 @@ class Response(NamedTuple):
     data: Any = None
     cookie: str | None = None
     media_type: str = JSON_TYPE
+    etag: str | None = None
+    inline_image: bool = False
 
     def encode(self, *, tls: bool = False) -> bytes:
         lines = [f"HTTP/1.1 {self.status} {HTTPStatus(self.status).phrase}",
-                 "Connection: close", "Cache-Control: no-store",
-                 "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY",
-                 "Content-Security-Policy: " + _CSP]
+                 "Connection: close",
+                 "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY"]
+        if self.inline_image:
+            lines.extend(("Content-Disposition: inline", "Content-Security-Policy: default-src 'none'"))
+        else:
+            lines.append("Content-Security-Policy: " + _CSP)
+        if self.etag is not None and self.status in (200, 304):
+            lines.extend(("Cache-Control: private, no-cache", f"ETag: {self.etag}"))
+        else:
+            lines.append("Cache-Control: no-store")
         if tls:
             lines.append("Strict-Transport-Security: max-age=31536000")
         if self.cookie:
             lines.append("Set-Cookie: " + self.cookie)
         body = b""
-        if self.status != 204:
+        if self.status not in (204, 304):
             body = self.data if isinstance(self.data, bytes) else json.dumps(self.data).encode()
             lines.extend((f"Content-Type: {self.media_type}", f"Content-Length: {len(body)}"))
         return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body
@@ -225,7 +237,44 @@ def error(status: int, code: str, message: str) -> Response:
     return Response(status, {"error": {"code": code, "message": message}})
 
 
-def static_file(root: Path, path: str) -> Response:
+_STATIC_CACHE_ENTRIES = 64
+_STATIC_CACHE_MAX_FILE_BYTES = 512 * 1024
+_STATIC_CACHE: OrderedDict[tuple[int, int, int, int], tuple[str, str, bytes]] = OrderedDict()
+_STATIC_CACHE_LOCK = threading.Lock()
+
+
+def _static_key(info: os.stat_result) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def _static_asset(fd: int, name: str) -> tuple[str, str, bytes]:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise LookupError("Asset not found.")
+    key = _static_key(info)
+    # A rename or hard link can give the same inode a different media type.
+    media = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    with _STATIC_CACHE_LOCK:
+        cached = _STATIC_CACHE.get(key)
+        if cached is not None and cached[1] == media:
+            _STATIC_CACHE.move_to_end(key)
+            return cached
+
+    # Keep disk I/O and hashing outside the lock shared by request threads.
+    with open(fd, "rb", closefd=False) as asset:
+        data = asset.read()
+    etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+    entry = (etag, media, data)
+    if len(data) == info.st_size <= _STATIC_CACHE_MAX_FILE_BYTES and _static_key(os.fstat(fd)) == key:
+        with _STATIC_CACHE_LOCK:
+            _STATIC_CACHE[key] = entry
+            _STATIC_CACHE.move_to_end(key)
+            if len(_STATIC_CACHE) > _STATIC_CACHE_ENTRIES:
+                _STATIC_CACHE.popitem(last=False)
+    return entry
+
+
+def static_file(root: Path, path: str, if_none_match: str | None = None) -> Response:
     if path == "/":
         name = "index.html"
     elif path.startswith("/static/"):
@@ -234,35 +283,28 @@ def static_file(root: Path, path: str) -> Response:
         name = path[1:]
     else:
         raise LookupError("Unknown route.")
-    if any(not part or part.startswith(".") for part in name.split("/")):
+    parts = name.split("/")
+    if any(not part or part.startswith(".") for part in parts):
         raise PermissionError("Invalid asset path.")
     try:
-        base = root.resolve(strict=True)
-        file = (base / name).resolve(strict=True)
-        if root.is_symlink() or not file.is_relative_to(base):
-            raise PermissionError("Invalid asset path.")
-        parts = file.relative_to(base).parts
-        if not parts or any(p.startswith(".") for p in parts):
-            raise PermissionError("Invalid asset path.")
-        # A directory could be replaced after resolve(). Pin each resolved
-        # component on Linux and refuse to follow any new symlinks.
+        # Pin the original components, including the web root, even on cache hits.
         with ExitStack() as stack:
             directory = None
-            for component in (base, *parts[:-1]):
+            for component in (*root.parts, *parts[:-1]):
                 directory = os.open(component, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
                 stack.callback(os.close, directory)
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             stack.callback(os.close, fd)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise LookupError("Asset not found.")
-            with open(fd, "rb", closefd=False) as asset:
-                data = asset.read()
+            etag, media, data = _static_asset(fd, parts[-1])
     except PermissionError:
         raise PermissionError("Invalid asset path.") from None
     except (OSError, RuntimeError):
         raise LookupError("Asset not found.") from None
-    media = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
-    return Response(200, data, media_type=media)
+    if if_none_match:
+        tags = (tag.strip().removeprefix("W/") for tag in if_none_match.split(","))
+        if if_none_match == "*" or etag in tags:
+            return Response(304, etag=etag)
+    return Response(200, data, media_type=media, etag=etag)
 
 
 def fields(data: dict, allowed: str, required: str = "") -> dict:
@@ -520,9 +562,9 @@ class OrbitDaemon:
     async def _route(self, request: Request, peer: str) -> Response | Upgrade:
         method, path, query, headers, _ = request
         if method == "GET" and not path.startswith(("/api/", "/ws/")):
-            return await asyncio.to_thread(static_file, self.web_root, path)
+            return await asyncio.to_thread(static_file, self.web_root, path, headers.get("if-none-match"))
         if method == "GET" and path == "/api/health":
-            return Response(200, {"version": "0.16.1", "daemon_id": self.daemon_id,
+            return Response(200, {"version": "0.17.0", "daemon_id": self.daemon_id,
                                   "bind_mode": "lan" if self.lan else "loopback",
                                   "auth_required": self.auth.required, "harnesses": self.harnesses,
                                   "active_sessions": len(self._watchers),
@@ -722,7 +764,7 @@ class OrbitDaemon:
             except (auth.HTTPError, OSError, ValueError, RuntimeError):
                 shared_summary = None
             return Response(200, self._hub_service().build_capabilities(
-                daemon_id=self.daemon_id, version="0.16.1",
+                daemon_id=self.daemon_id, version="0.17.0",
                 bind_mode="lan" if self.lan else "loopback",
                 auth_required=self.auth.required, role=identity.role,
                 harnesses=self.harnesses, active_sessions=len(self._watchers),
@@ -757,7 +799,7 @@ class OrbitDaemon:
                 raise ValueError("refresh must be 0 or 1.")
             local_health = {
                 "daemon_id": self.daemon_id,
-                "version": "0.16.1",
+                "version": "0.17.0",
                 "bind_mode": "lan" if self.lan else "loopback",
                 "auth_required": self.auth.required,
                 "harnesses": self.harnesses,
@@ -1540,6 +1582,12 @@ class OrbitDaemon:
                 max_bytes=int(max_bytes_raw), max_lines=int(max_lines_raw), redact=True,
             )
             return Response(200, {"project_id": pid, "worktree": worktree, **preview})
+        if action == "file-raw":
+            params = fields(query, "path worktree", "path")
+            worktree = params.get("worktree") or None
+            scoped = await asyncio.to_thread(svc.resolve_scoped_root, project["root_path"], worktree=worktree)
+            img = await asyncio.to_thread(svc.read_file_image, scoped, params["path"])
+            return Response(200, img["data"], media_type=img["media_type"], inline_image=True)
         raise LookupError("Unknown file browser route.")
 
     def _active_session_ids(self) -> list[int]:

@@ -1,5 +1,45 @@
 # Changes
 
+## 0.17.0 · 2026-12-28
+
+- **Safe Markdown & raster image viewer + `Ctrl+Click` terminal paths (Wave 17):**
+  - Added strictly scoped `GET /api/projects/<id>/file-raw` in `orbit_lib/orbit_files.py`
+    and `orbitd.py` (PNG/JPEG/WEBP/GIF only up to `8 MiB`, magic-byte verified,
+    `O_NOFOLLOW` pinned, `Content-Security-Policy: default-src 'none'` preserved
+    through `orbit_workspace.py`, `X-Content-Type-Options: nosniff`,
+    `Cache-Control: no-store`, blocked `403` for worker tokens; SVG/HTML/PDF rejected).
+  - Added pure-DOM Markdown renderer (`web/md_viewer.js`, zero `innerHTML`,
+    strips HTML comments, renders raw HTML as literal text, blocks external
+    URLs/images) and wired `Rendered | Raw` toggle, live raster image zoom &
+    safe `rel="noopener noreferrer"` Open link, and optional `#L` line jump
+    into `web/files_ui.{js,css}`.
+  - Added conservative `Ctrl+Click`/`Cmd+Click`-only in-project file path links
+    in xterm.js (`web/term_links.js`), suppressed xterm's built-in OSC-8
+    hyperlink opener (`linkHandler: {activate() {}}`), and kept plain clicks
+    and text selection untouched.
+  - Added SQLite `PRAGMA busy_timeout=5000` in `orbit_lib/orbit_db.py` and a
+    bounded in-memory `O_NOFOLLOW`-verified static asset `ETag` cache in
+    `orbitd.py`.
+- Consolidated five top-bar ops pills (`LAN`, `Forgejo`, `Doctor`, `Backup`,
+  `Fleet`) into one accessible tabbed **Ops** hub (`web/ops_hub.{js,css}`)
+  with lazy per-tab mounting, keyboard navigation, and remembered active tab;
+  consolidated project **Worktrees** and **Git remotes** into a unified
+  **Repo** tabbed modal alongside **Files**, **Manage**, and **+ Worker**.
+- Added controller-only **Revoke all browser sessions** (`POST /api/auth/revoke-all`)
+  inside the **Orbit** host dialog when loopback auth is enabled.
+- Lazy-loaded modal JS modules and stylesheets on demand (cutting initial
+  page-load requests) and throttled background `/api/accounts` polling to
+  every 5th tick (still refreshing on demand and on manual Refresh).
+- Added strong SHA-256 `ETag` + `If-None-Match` → `304 Not Modified` with
+  `Cache-Control: private, no-cache` on static web assets in both `orbitd.py`
+  and `orbit_workspace.py` while keeping `Cache-Control: no-store` strictly
+  on `/api/*` responses and retaining all CSP/HSTS/XFO security headers.
+- Shortened full 40-char base SHAs in Worktrees diff headings to 8-char
+  short SHAs with full-SHA tooltips and tightened card/action wrapping in
+  `web/panels.{js,css}`.
+- Added disposable fictional `"Atlas"` demo workspace seeder and headless
+  screenshot capture helper (`scripts/orbit_demo.py`).
+
 ## 0.16.1 · 2026-12-28
 
 **Waves 15 & 15.1** add opt-in Coordinator-host cloud-batch execution (dry-run

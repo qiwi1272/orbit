@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
 from http.client import HTTPConnection
 import importlib.util
 import json
@@ -137,7 +138,9 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
         if code == 204:
             self.assertEqual(content, b"")
             return None
-        return json.loads(content) if path.startswith("/api/") else content
+        if path.startswith("/api/") and self.headers.get_content_type() == "application/json":
+            return json.loads(content)
+        return content
 
     async def spawn(self, headers=None, **options):
         headers = headers or {}
@@ -412,6 +415,116 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(path=path):
                 content = await self.request("GET", path, status=(400, 403, 404))
                 self.assertNotIn(b"private", content)
+
+    async def test_static_revalidation(self):
+        await self.start()
+        (self.web / "vendor").mkdir()
+        for path, filename, data in (("/", "index.html", b"Orbit"),
+                                     ("/static/app.css?v=1", "app.css", b"body {}"),
+                                     ("/vendor/app.js", "vendor/app.js", b"script")):
+            asset = self.web / filename
+            asset.write_bytes(data)
+            etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+            cases = ((None, 200), ('"stale", W/"*"', 200), ('"a,*,b"', 200), (etag, 304), ("W/" + etag, 304),
+                     (f'"old", W/{etag}, "other"', 304), ("*", 304))
+            for validator, status in cases:
+                with self.subTest(path=path, validator=validator):
+                    headers = {} if validator is None else {"If-None-Match": validator}
+                    body = await self.request("GET", path, status=status, **headers)
+                    self.assertEqual(self.headers.get_all("ETag"), [etag])
+                    self.assertEqual(self.headers.get_all("Cache-Control"), ["private, no-cache"])
+                    self.assertEqual(self.headers["Content-Security-Policy"], orbitd._CSP)
+                    self.assertEqual(self.headers["X-Content-Type-Options"], "nosniff")
+                    self.assertEqual(self.headers["X-Frame-Options"], "DENY")
+                    self.assertNotIn("Strict-Transport-Security", self.headers)
+                    if status == 304:
+                        self.assertEqual(body, b"")
+                        self.assertNotIn("Content-Type", self.headers)
+                        self.assertIn(self.headers["Content-Length"], (None, "0"))
+                    else:
+                        self.assertEqual(body, data)
+                        self.assertIn("Content-Type", self.headers)
+                        self.assertEqual(self.headers["Content-Length"], str(len(data)))
+            changed = data.upper()
+            later = asset.stat().st_mtime_ns + 1_000_000_000
+            asset.write_bytes(changed)
+            os.utime(asset, ns=(later, later))
+            body = await self.request("GET", path, **{"If-None-Match": etag})
+            self.assertEqual(body, changed)
+            self.assertEqual(self.headers["ETag"], f'"{hashlib.sha256(changed).hexdigest()[:16]}"')
+
+    def test_static_cache_hits_and_replacements(self):
+        asset = self.web / "app.css"
+        asset.write_bytes(b"body {}")
+        path = "/static/app.css"
+        first = orbitd.static_file(self.web, path)
+        with patch.object(orbitd, "open", create=True) as read, patch.object(hashlib, "sha256") as digest:
+            self.assertEqual(orbitd.static_file(self.web, path), first)
+            self.assertEqual(orbitd.static_file(self.web, path, first.etag).status, 304)
+            read.assert_not_called()
+            digest.assert_not_called()
+
+        # Even with a preserved timestamp, a size change or new inode invalidates the entry.
+        stamp = asset.stat().st_mtime_ns
+        asset.write_bytes(b"body { color: red }")
+        os.utime(asset, ns=(stamp, stamp))
+        edited = orbitd.static_file(self.web, path, first.etag)
+        self.assertEqual(edited.data, b"body { color: red }")
+        replacement = self.web / "other.css"
+        replacement.write_bytes(b"body { color: tan }")
+        os.utime(replacement, ns=(stamp, stamp))
+        replacement.replace(asset)
+        self.assertEqual(orbitd.static_file(self.web, path, edited.etag).data, b"body { color: tan }")
+        asset.rename(self.web / "app.txt")
+        self.assertEqual(orbitd.static_file(self.web, "/static/app.txt").media_type, "text/plain")
+
+    def test_static_cache_rejects_symlink_to_cached_asset(self):
+        asset = self.web / "vendor/app.js"
+        asset.parent.mkdir()
+        asset.write_bytes(b"script")
+        path = "/vendor/app.js"
+        cached = orbitd.static_file(self.web, path)
+        for component in (asset, asset.parent, self.web):
+            with self.subTest(component=component):
+                moved = component.rename(component.with_name("saved"))
+                component.symlink_to(moved)
+                with self.assertRaises((LookupError, PermissionError)):
+                    orbitd.static_file(self.web, path, cached.etag)
+                component.unlink()
+                moved.rename(component)
+
+    def test_static_cache_bounds(self):
+        with patch.dict(orbitd._STATIC_CACHE, clear=True), patch.object(orbitd, "_STATIC_CACHE_ENTRIES", 2):
+            for name in ("a", "b", "c"):
+                (self.web / name).write_bytes(name.encode())
+                orbitd.static_file(self.web, "/static/" + name)
+            self.assertEqual([entry[2] for entry in orbitd._STATIC_CACHE.values()], [b"b", b"c"])
+            large = b"x" * (orbitd._STATIC_CACHE_MAX_FILE_BYTES + 1)
+            (self.web / "large").write_bytes(large)
+            self.assertEqual(orbitd.static_file(self.web, "/static/large").data, large)
+            self.assertEqual([entry[2] for entry in orbitd._STATIC_CACHE.values()], [b"b", b"c"])
+
+    async def test_static_tls_response_bytes(self):
+        await self.start()
+        (self.web / "index.html").write_bytes(b"Orbit")
+        for headers, status, expected in (({}, b"200 OK", b"Orbit"),
+                                          ({"if-none-match": "*"}, b"304 Not Modified", b"")):
+            request = orbitd.Request("GET", "/", {}, headers, b"")
+            response = await self.daemon._route(request, "127.0.0.1")
+            # HTTPConnection discards 304 bodies, so also check the raw encoding.
+            head, body = response.encode(tls=True).split(b"\r\n\r\n", 1)
+            self.assertTrue(head.startswith(b"HTTP/1.1 " + status + b"\r\n"))
+            self.assertIn(b"Strict-Transport-Security: max-age=31536000", head)
+            self.assertEqual(body, expected)
+
+    async def test_api_and_errors_ignore_static_validators(self):
+        await self.start()
+        for path, status in (("/api/health", 200), ("/api/projects", 200), ("/api/missing", 404),
+                             ("/static/missing.js", 404), ("/vendor/.private", 403)):
+            with self.subTest(path=path):
+                await self.request("GET", path, status=status, **{"If-None-Match": "*"})
+                self.assertEqual(self.headers.get_all("Cache-Control"), ["no-store"])
+                self.assertNotIn("ETag", self.headers)
 
     async def test_lan_pair_origin_bearer_and_logout(self):
         await self.start(host="127.0.0.1", lan=True, allow_insecure_lan=True)
@@ -1350,6 +1463,62 @@ class OrbitDaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("supersecret", preview["content"])
         await self.request("GET", f"/api/projects/{proj['id']}/file-preview?path=.env", status=403, Cookie=cookie)
         await self.request("GET", f"/api/projects/{proj['id']}/file-preview?path=../outside", status=400, Cookie=cookie)
+
+    async def test_file_raw_scoped_image_and_headers(self):
+        # One grayscale pixel, including non-UTF-8 bytes.
+        png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b55"
+            "0000000a49444154789c636000000002000148afa4710000000049454e44ae426082"
+        )
+        files = Mock(spec=["resolve_scoped_root", "read_file_image"])
+        scoped = self.root / ".orbit-worktrees" / "topic"
+        files.resolve_scoped_root.return_value = scoped
+        files.read_file_image.return_value = {
+            "path": str(scoped / "art/pixel.png"), "size": len(png), "media_type": "image/png", "data": png,
+        }
+        await self.start(files=files, require_auth=True, observer_token=True)
+        project = (await self.request("POST", "/api/projects", self.project, 201,
+                                      Authorization="Bearer " + self.daemon.auth.controller_token))["project"]
+        path = f"/api/projects/{project['id']}/file-raw"
+        cookie = await self.pair("observer")
+        body = await self.request("GET", path + "?path=art%2Fpixel.png&worktree=topic",
+                                  Cookie=cookie, **{"If-None-Match": "*"})
+        self.assertEqual(body, png)
+        files.resolve_scoped_root.assert_called_once_with(project["root_path"], worktree="topic")
+        files.read_file_image.assert_called_once_with(scoped, "art/pixel.png")
+        for name, value in (("Content-Type", "image/png"), ("Content-Length", str(len(png))),
+                            ("Content-Disposition", "inline"), ("Content-Security-Policy", "default-src 'none'"),
+                            ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+                            ("Cache-Control", "no-store")):
+            self.assertEqual(self.headers.get_all(name), [value], name)
+        self.assertNotIn("ETag", self.headers)
+        self.assertNotIn("Strict-Transport-Security", self.headers)
+
+        request = orbitd.Request("GET", path, {"path": "art/pixel.png", "worktree": "topic"},
+                                 {"authorization": "Bearer " + self.daemon.auth.observer_token}, b"")
+        response = await self.daemon._route(request, "192.0.2.9")
+        head, body = response.encode(tls=True).split(b"\r\n\r\n", 1)
+        self.assertIn(b"Strict-Transport-Security: max-age=31536000", head)
+        self.assertEqual(body, png)
+
+    async def test_file_raw_rejects_workers_invalid_queries_and_svg(self):
+        files = Mock(spec=["resolve_scoped_root", "read_file_image"])
+        files.resolve_scoped_root.return_value = self.root
+        files.read_file_image.side_effect = ValueError("Unsupported or invalid image file.")
+        await self.start(files=files)
+        project = (await self.request("POST", "/api/projects", self.project, 201))["project"]
+        path = f"/api/projects/{project['id']}/file-raw"
+        worker = self.daemon.auth.issue_worker_token(1, None, project["id"])
+        await self.request("GET", path + "?path=pixel.png", status=403, Authorization="Bearer " + worker)
+        await self.request("GET", path, status=400)
+        await self.request("GET", path + "?path=pixel.png&max_bytes=1", status=400)
+        files.resolve_scoped_root.assert_not_called()
+        files.read_file_image.assert_not_called()
+
+        error = await self.request("GET", path + "?path=icon.svg", status=400)
+        self.assertEqual(error["error"]["code"], "invalid_request")
+        files.resolve_scoped_root.assert_called_once_with(project["root_path"], worktree=None)
+        files.read_file_image.assert_called_once_with(self.root, "icon.svg")
 
     async def test_wave14_1_settings_consumers_live_refresh(self):
         settings_mod = orbitd.sibling("orbit_settings")
